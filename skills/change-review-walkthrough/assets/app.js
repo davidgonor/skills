@@ -47,7 +47,7 @@ function persist() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     lastSaved = blob;
-    if (LIVE) fetch('/state', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Token': D.post.token}, body: blob}).catch(() => { lastSaved = ''; });
+    if (LIVE) fetch('state', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Token': D.post.token}, body: blob}).catch(() => { lastSaved = ''; });
     else try { localStorage.setItem(STORE, blob); } catch (e) {}
   }, 400);
 }
@@ -118,6 +118,7 @@ const where = LOCAL ? 'Claude' : (D.post ? D.post.repo + '#' + D.post.number : '
 function header() {
   const d = S.viewed.size, t = FILES.length;
   return '<header class="head"><div><h1>' + esc(D.title) + (/^https?:\/\//.test(D.url || '') ? ' <a class="prlink" href="' + esc(D.url) + '" target="_blank" rel="noopener">' + esc(D.ref || D.url) + '</a>' : '') + '</h1>' +
+    (LIVE ? '<p class="hub"><a href="../../">&#8592; All walkthroughs</a></p>' : '') +
     '<p class="src">' + esc(D.source) + ' ' + t + ' files, +' + T.add + ' -' + T.del + '.' + (ROUND ? ' <b>' + esc(ROUND.label) + '</b>' + (ROUND.note ? ': ' + esc(ROUND.note) : '') : '') + '</p>' +
     (D.pr_body ? btn('desc', '', 'lnk desct', (S.desc ? '&#9662; Hide' : '&#9656; Show') + ' PR description', 'desc', 'aria-expanded="' + S.desc + '"') : '') + '</div>' +
     '<div class="prog"><div class="meter" role="progressbar" aria-valuemin="0" aria-valuemax="' + t + '" aria-valuenow="' + d + '" aria-label="Files viewed"><span style="width:' + (d / t * 100) + '%"></span></div><span>' + d + ' of ' + t + ' viewed</span></div></header>' +
@@ -341,7 +342,7 @@ const reviewText = () => S.review + '\n\n' + pending().map(c => '#' + c.n + ' ['
 const ownByKey = k => S.own.find(o => o.key === k);
 function addOwn(o) { o.key = 'u' + (++S.nid); o.body = ''; o.dec = 'approved'; S.own.push(o); S.focusKey = 'own:' + o.key; S.pv[o.key] = false; return o; }
 async function loadFile(fid) {
-  const j = await call('/file', {path: byId[fid].path});
+  const j = await call('file', {path: byId[fid].path});
   S.ft[fid] = {lines: j.lines};
 }
 function expand(fid, g, dir) {
@@ -422,7 +423,7 @@ async function submitReview() {
   if (!confirm(msg + (und ? '\n' + und + ' undecided Claude draft' + (und === 1 ? ' is' : 's are') + ' not included.' : ''))) return;
   S.busy = 'review'; S.reviewErr = ''; S.reviewWarn = ''; render();
   try {
-    const j = await call('/review', body);
+    const j = await call('review', body);
     S.reviewUrl = j.url || 'ok'; body.keys.forEach(k => S.posted[k] = S.reviewUrl); S.status = LOCAL ? 'Sent to Claude' : 'Review posted';
     if (j.errors && j.errors.length) S.reviewWarn = 'Posted the review, but: ' + j.errors.join('; ');
   } catch (e) { S.reviewErr = e.message; }

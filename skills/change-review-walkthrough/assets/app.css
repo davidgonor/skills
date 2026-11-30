@@ -15,6 +15,7 @@ code,pre,textarea{font-family:var(--mono)}
 .wrap{max-width:1600px;margin:0 auto;padding:22px 20px}
 .head{display:flex;justify-content:space-between;align-items:flex-end;gap:20px;border-bottom:2px solid var(--ink);padding-bottom:14px}
 .head h1{font-size:2rem;line-height:1.15;font-weight:700;letter-spacing:-.01em;margin-bottom:6px}
+.hub{margin:4px 0 0;font-size:.85rem}.hub a{color:var(--accent)}
 .prlink{font:500 .95rem var(--mono);color:var(--accent);white-space:nowrap;margin-left:6px}
 .head .src{color:var(--mute);font-size:.92rem;max-width:90ch}
 .prog{display:grid;gap:4px;justify-items:end;font-size:.9rem}
@@ -166,6 +167,26 @@ textarea.rb{min-height:3.5em}
 .loose .th{margin-left:12px}
 .chip.th-chip{border-style:dashed}
 .taw{position:relative}
+/* hub index (serve.py) */
+.hubwrap{max-width:980px}
+.hubwrap>.panel{margin-top:20px}
+.hlist{padding:0}
+.hl{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 16px;padding:16px 18px;border-top:1px solid var(--line)}
+.hl:first-child{border-top:0}
+.hl h2{font-size:1.15rem;font-weight:700;line-height:1.3}
+.hl h2>a:first-child{color:inherit;text-decoration:none}
+.hl h2>a:first-child:hover{text-decoration:underline}
+.hl .src{grid-column:1;color:var(--mute);font-size:.9rem}
+.hst{grid-column:2;grid-row:1;align-self:start;display:flex;align-items:center;gap:8px}
+.hst .stc{display:inline-block;margin-left:0}
+/* remove: the status tag's box with a solid border, so the two line up as a pair */
+.hrm{display:inline-flex;align-items:center;height:22px;padding:0 8px;font:600 11.5px/20px var(--sans);color:var(--mute);background:transparent;border:1px solid var(--line2);border-radius:2px;white-space:nowrap}
+.hrm:hover,.hrm:focus-visible{color:var(--del);border-color:var(--del);background:var(--delbg)}
+.prog .hrm{margin-top:4px}
+a.stc{text-decoration:none}a.stc:hover{background:var(--hover)}
+.hfacts{grid-column:1;display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;font-size:.88rem;margin-top:4px}
+.hl.done h2>a:first-child{color:var(--mute)}
+.hempty h2{margin-bottom:4px}
 @media (max-width:1100px){
 .layout{grid-template-columns:240px minmax(0,1fr);gap:16px}
 .cm{margin-left:24px}
@@ -175,6 +196,7 @@ textarea.rb{min-height:3.5em}
 .head{flex-direction:column;align-items:stretch;gap:10px}
 .head h1{font-size:1.5rem}
 .prog{justify-items:start}
+.hl{grid-template-columns:minmax(0,1fr)}.hst{grid-column:1;grid-row:auto}
 .layout{grid-template-columns:minmax(0,1fr)}
 .side{position:static;max-height:none}
 .side>ol:last-child{max-height:40vh;overflow:auto}

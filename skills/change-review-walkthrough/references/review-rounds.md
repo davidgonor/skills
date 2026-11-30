@@ -2,7 +2,7 @@
 
 ## Local verdict
 
-The local server writes `feedback.json` alongside `data.json` and exits when the reviewer submits. Wait for that file and read the verdict, line comments, file comments, and replies.
+When the reviewer submits, the hub writes `feedback.json` alongside `data.json` and keeps serving. Wait for that file and read the verdict, line comments, file comments, and replies.
 
 | Verdict | Action |
 | --- | --- |
