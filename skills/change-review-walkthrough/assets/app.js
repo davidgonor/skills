@@ -16,18 +16,21 @@ const SEVN = {important: 'Important', question: 'Question', suggestion: 'Suggest
 const CM = FILES.flatMap((f, fi) => (f.comments || []).map((c, ci) => ({...c, fid: f.id, key: f.id + '.' + ci, ref: f.path + ':' + c.line, fi}))).sort((a, b) => a.fi - b.fi || a.line - b.line);
 CM.forEach((c, i) => c.n = i + 1);
 const BYSEV = CM.slice().sort((a, b) => SEV.indexOf(a.sev) - SEV.indexOf(b.sev) || a.n - b.n);
-const cmOf = id => CM.filter(c => c.fid === id);
+/* A draft whose line changed or is gone after a refresh is outdated: kept and shown, never placed on a line or posted. */
+const cmOf = id => CM.filter(c => c.fid === id && !c.outdated);
+const lostOf = id => CM.filter(c => c.fid === id && c.outdated);
 const START = FILES[0];
 const THREADS = D.threads || [];
 const thOf = f => THREADS.filter(t => t.path === f.path);
 const ORPHANS = THREADS.filter(t => !FILES.some(f => f.path === t.path));
 const ROUND = D.round && D.round.label ? D.round : null;
+const LV = D.live || null;
 const inRound = f => (f.diff || []).some(h => h.rows.some(r => r[4]));
 const EVENTS = LOCAL ? [['QUESTIONS', 'Questions'], ['FIX', 'Fix these'], ['APPROVE', 'Looks good']] : [['COMMENT', 'Comment'], ['APPROVE', 'Approve'], ['REQUEST_CHANGES', 'Request changes']];
 
 const S = {cur: START.id, viewed: new Set(), collapsed: new Set(FILES.filter(f => f.generated).map(f => f.id)), edits: {}, dec: {}, event: LOCAL ? 'FIX' : 'COMMENT', ready: false,
   own: [], nid: 0, posted: {}, err: {}, busy: '', copied: '', flash: '', status: '', review: (D.review && D.review.body) || '', reviewUrl: '', reviewErr: '', reviewWarn: '',
-  pv: {}, thOpen: {}, cmc: {}, res: {}, desc: false, onlyRound: false, exp: {}, ft: {}, focusKey: ''};
+  pv: {}, thOpen: {}, cmc: {}, res: {}, desc: false, onlyRound: false, exp: {}, ft: {}, focusKey: '', gen: LV ? LV.gen : 0, upd: null, updSig: '', dot: false, pulse: 0, note: '', stale: false, liveErr: ''};
 /* Restore saved edits, decisions and your own comments: from serve.py when served, else from this browser. */
 const STORE = 'walkthrough:' + (D.url || D.title) + ':' + ((D.review && D.review.head) || '') + ':' + (ROUND ? ROUND.label : '');
 const SAVED = D.saved || (() => { try { return JSON.parse(localStorage.getItem(STORE) || 'null'); } catch (e) { return null; } })();
@@ -40,25 +43,52 @@ if (SAVED) {
   S.reviewUrl = SAVED.reviewUrl || '';
   (SAVED.posted || []).forEach(k => { S.posted[k] = S.reviewUrl || 'posted'; });
 }
+/* serve.py refreshes a PR walkthrough when the PR moves. Carry each of your own line comments to where its line sits now;
+   one whose line changed or is gone is marked outdated and kept. `from` is the refresh these anchors were last carried to. */
+function carryOwn(from) {
+  const maps = LV ? LV.maps.filter(m => m.gen > from) : [];
+  if (!maps.length) return;
+  S.own.forEach(o => {
+    if (o.kind !== 'line' || o.outdated) return;
+    const f = byId[o.fid], to = p => {
+      let line = p.line;
+      for (const m of maps) { const v = (m.files[f.path] || {})[(p.side === 'LEFT' ? 'L:' : 'R:') + line]; if (v === null) return null; if (v !== undefined) line = v; }
+      return {side: p.side, line};
+    };
+    const find = p => { for (let h = 0; h < (f.diff || []).length; h++) { const i = f.diff[h].rows.findIndex(r => p.side === 'LEFT' ? r[0] === '-' && r[2] === p.line : r[0] !== '-' && r[3] === p.line); if (i >= 0) return [h, i]; } return null; };
+    const a = to(o.start), b = to(o.end), x = a && find(a), y = b && find(b);
+    if (!x || !y || x[0] !== y[0] || x[1] > y[1]) { o.outdated = true; return; }
+    Object.assign(o, {start: a, end: b, h: x[0], lo: x[1], hi: y[1]});
+  });
+}
+carryOwn(SAVED && SAVED.gen || 0);
 let saveTimer = null, lastSaved = '';
+const stateBlob = () => JSON.stringify({edits: S.edits, dec: S.dec, review: S.review, event: S.event, viewed: [...S.viewed], own: S.own, nid: S.nid, ready: S.ready, res: S.res, gen: S.gen});
+const saveReq = blob => fetch('state', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Token': D.post.token}, body: blob});
 function persist() {
-  const blob = JSON.stringify({edits: S.edits, dec: S.dec, review: S.review, event: S.event, viewed: [...S.viewed], own: S.own, nid: S.nid, ready: S.ready, res: S.res});
+  const blob = stateBlob();
   if (blob === lastSaved) return;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     lastSaved = blob;
-    if (LIVE) fetch('state', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Token': D.post.token}, body: blob}).catch(() => { lastSaved = ''; });
+    if (LIVE) saveReq(blob).then(r => { if (r.status === 409) { S.stale = true; paintLive(); } else if (!r.ok) lastSaved = ''; }).catch(() => { lastSaved = ''; });
     else try { localStorage.setItem(STORE, blob); } catch (e) {}
   }, 400);
+}
+async function flushState() {
+  clearTimeout(saveTimer);
+  const blob = stateBlob(), r = await saveReq(blob);
+  if (!r.ok) throw new Error(r.status === 409 ? 'This page is out of date. Reload it first.' : 'Could not save your drafts, so nothing was refreshed.');
+  lastSaved = blob;
 }
 
 /* ---------- drafts: Claude's (CM) and yours (S.own: line ranges, whole files, thread replies) ---------- */
 const txt = c => S.edits[c.key] !== undefined ? S.edits[c.key] : c.body;
 /* Claude's drafts start undecided; yours start approved, since you wrote them. Only approved ones are sent. */
-const stateOf = c => S.posted[c.key] ? 'posted' : S.dec[c.key] || 'draft';
-const ownState = o => S.posted[o.key] ? 'posted' : o.dec || 'approved';
-const STN = {draft: 'Draft', approved: 'Approved', dismissed: 'Dismissed', posted: LOCAL ? 'Sent' : 'Posted'};
-const pending = () => CM.filter(c => stateOf(c) === 'approved' && txt(c).trim());
+const stateOf = c => S.posted[c.key] ? 'posted' : c.outdated ? 'outdated' : S.dec[c.key] || 'draft';
+const ownState = o => S.posted[o.key] ? 'posted' : o.outdated ? 'outdated' : o.dec || 'approved';
+const STN = {draft: 'Draft', approved: 'Approved', dismissed: 'Dismissed', outdated: 'Outdated', posted: LOCAL ? 'Sent' : 'Posted'};
+const pending = () => CM.filter(c => stateOf(c) === 'approved' && txt(c).trim());  // an outdated draft is never 'approved', so it is never posted
 const ownPending = () => S.own.filter(o => ownState(o) === 'approved' && o.body.trim());
 const countOf = s => CM.filter(c => stateOf(c) === s).length;
 const sideOf = r => r[0] === '-' ? {side: 'LEFT', line: r[2]} : {side: 'RIGHT', line: r[3]};
@@ -107,6 +137,7 @@ const stat = f => '<span class="stat"><span class="a">+' + (f.add || 0) + '</spa
 const sevChip = (s, label) => '<span class="sev ' + s + '">' + (label || SEVN[s]) + '</span>';
 const sevBadges = id => SEV.filter(s => cmOf(id).some(c => c.sev === s)).map(s => sevChip(s, cmOf(id).filter(c => c.sev === s).length + ' ' + SEVN[s])).join(' ');
 const ownBadge = id => { const n = S.own.filter(o => o.fid === id).length; return n ? '<span class="chip you-chip">' + n + ' yours</span>' : ''; };
+const goneBadge = f => f.gone ? '<span class="chip rnd-chip">no longer in the PR</span>' : '';
 const roundBadge = f => ROUND && inRound(f) ? '<span class="chip rnd-chip">changed in ' + esc(ROUND.label) + '</span>' : '';
 const btn = (a, id, cls, inner, key, attrs) => '<button type="button" class="' + cls + '" data-act="' + a + '" data-id="' + esc(id || '') + '" data-fk="' + esc(key || a + '-' + (id || '')) + '" ' + (attrs || '') + '>' + inner + '</button>';
 /* textarea height that fits the draft without scrolling (about 95 mono chars per line at the comment width) */
@@ -134,20 +165,108 @@ function sidebar() {
   const files = shown.map(f =>
     '<li>' + btn('jump', f.id, 'sf' + (S.viewed.has(f.id) ? ' done' : '') + (f.id === S.cur ? ' sel' : ''),
       '<span class="ord"><span>' + (idxOf(f.id) + 1) + '</span></span><span class="nm">' + esc(base(f.path)) + '</span><span class="dir">' + esc(dirOf(f.path)) + '</span>' +
-      '<span class="row2">' + stat(f) + (f === START ? '<span class="start">start here</span>' : '') + (f.generated ? '<span class="chip">generated</span>' : '') + roundBadge(f) + sevBadges(f.id) + ownBadge(f.id) +
+      '<span class="row2">' + stat(f) + (f === START ? '<span class="start">start here</span>' : '') + (f.generated ? '<span class="chip">generated</span>' : '') + goneBadge(f) + roundBadge(f) + sevBadges(f.id) + ownBadge(f.id) +
       (thOf(f).length ? '<span class="chip th-chip">' + thOf(f).length + ' existing</span>' : '') + '</span>', 'side-' + f.id) + '</li>').join('');
   return '<nav class="panel side" aria-label="Jump to"><h2>Jump to</h2><ol class="nvsec">' + secs + '</ol>' +
     (ROUND ? btn('onlyround', '', 'viewed rndf' + (S.onlyRound ? ' on' : ''), (S.onlyRound ? '&#9745;' : '&#9744;') + ' Only changes from ' + esc(ROUND.label), 'onlyround', 'aria-pressed="' + S.onlyRound + '"') : '') +
     '<h3 class="nvh">Files in review order</h3><ol>' + files + '</ol></nav>';
 }
 
+/* ---------- the PR moving under an open review ---------- */
+function liveBar() {
+  if (!LV || !LIVE || S.reviewUrl) return '';
+  if (S.stale) return '<div class="panel live" role="alert"><p><b>This page is out of date.</b> The walkthrough was refreshed elsewhere, so nothing here is saved until you reload.</p>' + btn('reload', '', 'btn sm pri', 'Reload', 'reload') + '</div>';
+  const out = CM.filter(c => c.outdated).length + S.own.filter(o => o.outdated).length;
+  let h = '';
+  if (LV.head !== LV.written) h += '<div class="panel live" role="note"><p>The summary, file notes and findings were written at <code>' + esc(LV.written) + '</code>. The PR is now at <code>' + esc(LV.head) + '</code>' +
+    (LV.behind ? ', ' + LV.behind + ' commit' + (LV.behind === 1 ? '' : 's') + ' later' : '') + '. Lines changed since then are marked' + (out ? '; ' + out + ' draft' + (out === 1 ? ' is' : 's are') + ' outdated' : '') + '.</p></div>';
+  return h;
+}
+/* The "PR moved" notice is an edge tab pinned in the page's right margin, so it never shifts the layout or covers a control. It does not go
+   away on its own and never reloads the page: more changes update it in place, and only Dismiss or Refresh remove it. After a refresh the tab
+   says so. It retracts by itself when nothing needs you, and stays as "N outdated" until you click it to jump to the first outdated draft. */
+function noticeModel() {
+  if (!LV || !LIVE || S.reviewUrl || S.stale) return null;
+  const u = S.upd;
+  if (S.liveErr) return {kind: 'err', short: S.liveErr};
+  if (u && u.changed) {
+    const bits = [u.moved ? (u.behind === null ? 'new commits (history was rewritten)' : u.behind + ' new commit' + (u.behind === 1 ? '' : 's')) : '', u.body ? 'description edited' : '', u.comments ? u.comments + ' new comment' + (u.comments === 1 ? '' : 's') : ''].filter(Boolean);
+    return {kind: 'changed', short: bits.join(', '), count: (u.behind || 0) + (u.comments || 0) + (u.body ? 1 : 0), dot: S.dot};
+  }
+  return S.refreshed ? {kind: 'refreshed', r: S.refreshed} : null;
+}
+const refreshedText = r => 'Refreshed to ' + r.sha + (r.outdated ? '. ' + r.outdated + ' draft' + (r.outdated === 1 ? ' is' : 's are') + ' outdated' : '');
+function noticeHtml(m) {
+  if (m.kind === 'refreshed') {
+    const r = m.r;
+    return r.outdated ? btn('rjump', '', 'nE-tab warn', '✓ Refreshed &middot; ' + r.outdated + ' outdated', 'rjump')
+      : '<div class="nE-tab ok' + (S.rStage === 'retract' ? ' out' : '') + '"><i class="dot ok"></i> Refreshed to ' + esc(r.sha) + '</div>';
+  }
+  /* Dismiss folds the tab into a dot that stays until a refresh; the dot counts changes and a click reopens the card. It never reloads the page. */
+  if (m.kind === 'changed' && m.dot) return btn('pill', '', 'nE-dot p' + (S.pulse % 2), String(m.count > 9 ? '9+' : m.count || '\u2022'), 'pill',
+    'aria-label="PR changed on GitHub, ' + m.count + ' change' + (m.count === 1 ? '' : 's') + '. Open to refresh or dismiss." title="PR changed: ' + esc(m.short) + '"');
+  const card = S.pillOpen ? '<div class="nE-card">' + (m.kind === 'err' ? '<p class="perr">' + esc(m.short) + '</p>'
+    : '<p><b>The PR changed on GitHub:</b> ' + esc(m.short) + '.</p><p class="ro">Refresh keeps your drafts and comments; one whose line changed is marked outdated, never deleted.</p>') +
+    '<div class="acts">' + (m.kind === 'changed' ? btn('refresh', '', 'btn sm pri', S.busy === 'refresh' ? 'Refreshing...' : 'Refresh', 'refresh', S.busy ? 'disabled' : '') : '') +
+    btn('dismissnote', '', 'btn sm', 'Dismiss', 'tdis') + '</div></div>' : '';
+  return card + btn('pill', '', 'nE-tab', '<i class="dot"></i> ' + (m.kind === 'err' ? 'Refresh failed' : 'PR changed' + (m.count ? ' &middot; ' + m.count : '')), 'pill', 'aria-expanded="' + !!S.pillOpen + '"');
+}
+let toastShown = '', said = '';
+function paintLive() {
+  const el = document.getElementById('livebar'); if (el) el.innerHTML = liveBar();
+  const m = noticeModel(), t = document.getElementById('livetoast'), h = m ? noticeHtml(m) : '';
+  if (t && h !== toastShown) {
+    const had = t.contains && document.activeElement && t.contains(document.activeElement) ? document.activeElement.dataset.fk : null;
+    toastShown = h; t.innerHTML = h; t.hidden = !h;
+    if (had) { const n = t.querySelector('[data-fk="' + had + '"]'); if (n) n.focus({preventScroll: true}); }  // a repaint must not drop keyboard focus
+  }
+  const say = !m ? '' : m.kind === 'refreshed' ? refreshedText(m.r) : m.kind === 'err' ? m.short : (m.dot ? 'PR changed again: ' : 'PR changed on GitHub: ') + m.short + (m.dot ? '. The dot is still in the margin.' : '. Open the PR changed tab to refresh.');
+  if (say !== said) { said = say; document.getElementById('status').textContent = say; }
+  document.title = (m && m.kind === 'changed' ? '● ' : m && m.kind === 'refreshed' ? '✓ ' : '') + D.title + (D.ref ? ' (' + D.ref + ')' : '') + ' - walkthrough';
+}
+(function () {  // after a refresh: say so, then retract unless a draft went outdated
+  let at = ''; try { at = sessionStorage.getItem('wt-refreshed') || ''; sessionStorage.removeItem('wt-refreshed'); } catch (e) {}
+  if (!at || !LV) return;
+  S.refreshed = {sha: LV.head, outdated: CM.filter(c => c.outdated).length + S.own.filter(o => o.outdated).length};
+  if (!S.refreshed.outdated) setTimeout(() => { S.rStage = 'retract'; paintLive(); setTimeout(() => { S.refreshed = null; S.rStage = ''; paintLive(); }, 450); }, 6000);
+})();
+/* A refresh reloads the page, so carry the reading position across it: the file or panel at the top of the window and how far into it
+   you were, plus what you had open. A bare pixel offset would land on different content once the description or a file toggles. */
+function viewSnap() {
+  const el = [...document.querySelectorAll('section.file, #sec-focus, #sec-review, #sec-map')].find(e => e.getBoundingClientRect().bottom > 40);
+  return {at: el ? {id: el.id, off: Math.round(-el.getBoundingClientRect().top)} : null, cur: S.cur, collapsed: [...S.collapsed], desc: S.desc, onlyRound: S.onlyRound, thOpen: S.thOpen, cmc: S.cmc};
+}
+let restoreAt = null;
+(function restoreView() {
+  let v = null; try { v = JSON.parse(sessionStorage.getItem('wt-view') || 'null'); sessionStorage.removeItem('wt-view'); } catch (e) {}
+  if (!v) return;
+  if (byId[v.cur]) S.cur = v.cur;
+  S.collapsed = new Set(v.collapsed.filter(id => byId[id])); S.desc = !!v.desc && !!D.pr_body; S.onlyRound = !!v.onlyRound && !!ROUND;
+  S.thOpen = v.thOpen || {}; S.cmc = v.cmc || {}; restoreAt = v.at;
+})();
+async function doRefresh() {
+  if (S.busy) return;
+  S.busy = 'refresh'; S.liveErr = ''; render();
+  try { await flushState(); await call('refresh', {}); try { sessionStorage.setItem('wt-refreshed', '1'); sessionStorage.setItem('wt-view', JSON.stringify(viewSnap())); } catch (e) {} location.reload(); return; }
+  catch (e) { S.liveErr = e.message; S.pillOpen = true; }
+  S.busy = ''; render();
+}
+async function poll() {
+  if (!LV || !LIVE || S.busy || S.reviewUrl || S.stale || document.hidden) return;
+  try {
+    const j = await call('status', {});
+    if (j.gen !== S.gen) { S.stale = true; return paintLive(); }
+    if (JSON.stringify(j) !== S.updSig) { if (S.dot && j.changed) S.pulse++; S.updSig = JSON.stringify(j); S.upd = j; if (!j.changed) S.dot = false; paintLive(); }
+  } catch (e) {}
+}
+
 function focusView() {
   if (!FOCUS.length) return '';
   return '<section class="panel focus" id="sec-focus" aria-label="Where to spend your time"><h2>Where to spend your time</h2><p class="mute">The changes most worth your attention, most important first. Click a reference to jump to the line.</p><ol>' +
     FOCUS.map((x, i) => {
-      const f = byId[x.file], rel = CM.filter(c => c.fid === x.file && (x.lines || [x.line]).includes(c.line));
+      const f = byId[x.file], rel = CM.filter(c => c.fid === x.file && !c.outdated && (x.lines || [x.line]).includes(c.line));
       return '<li><span class="rk">' + (i + 1) + '</span><div><p class="ft">' + esc(x.title) + '</p><p class="why">' + esc(x.why) + '</p></div><div class="go">' +
-        btn('jump', x.file + ':' + x.line, 'lnk', '<code class="ref">' + esc(base(f.path)) + ':' + x.line + '</code>', 'focus-' + i) +
+        (x.outdated ? '<code class="ref">' + esc(base(f.path)) + '</code><span class="rel">outdated: that line changed</span>' : btn('jump', x.file + ':' + x.line, 'lnk', '<code class="ref">' + esc(base(f.path)) + ':' + x.line + '</code>', 'focus-' + i)) +
         (rel.length ? '<span class="rel">drafts ' + rel.map(c => '#' + c.n).join(', ') + '</span>' : '') + '</div></li>';
     }).join('') + '</ol></section>';
 }
@@ -164,12 +283,12 @@ function reviewBar() {
     btn('jumpown', o.key, 'lnk', '<code class="ref">' + esc(base(ownPath(o))) + (o.kind === 'line' ? ':' + o.end.line : '') + '</code> ' + esc(ownLabel(o)) + ': ' + esc((o.body || '(empty)').split('\n')[0].slice(0, 80)), 'allo-' + o.key) +
     '<span class="stc ' + ownState(o) + '">' + STN[ownState(o)] + '</span></li>').join('');
   return '<section class="panel rbar" id="sec-review" aria-label="' + (LOCAL ? 'Your review for Claude' : 'Pending review') + '"><h2>' + (LOCAL ? 'Your review for Claude' : 'Pending review') + '</h2>' +
-    '<div class="rsum"><b>' + CM.length + ' Claude drafts</b>' + counts.map(x => sevChip(x[0], x[1] + ' ' + SEVN[x[0]])).join(' ') + (S.own.length ? '<span class="chip you-chip">' + S.own.length + ' yours</span>' : '') +
+    '<div class="rsum"><b>' + CM.length + ' Claude drafts</b>' + counts.map(x => sevChip(x[0], x[1] + ' ' + SEVN[x[0]])).join(' ') + (CM.some(c => c.outdated) ? '<span class="chip rnd-chip">' + CM.filter(c => c.outdated).length + ' outdated</span>' : '') + (S.own.length ? '<span class="chip you-chip">' + S.own.length + ' yours</span>' : '') +
     (THREADS.length ? '<span class="chip th-chip">' + THREADS.length + ' existing threads</span>' : '') +
     '<span class="mute">' + n + ' to send; Claude drafts: ' + ['approved', 'draft', 'dismissed'].map(s => countOf(s) + ' ' + (s === 'draft' ? 'undecided' : s)).join(', ') + '.</span></div>' +
     '<p class="ro">Select line numbers (click, drag, or click then shift-click) to add your own comment. Use Comment on file in a file header for the whole file.</p>' +
     '<ol class="alld">' + BYSEV.map(c => '<li class="st-' + stateOf(c) + '">' + sevChip(c.sev) +
-      btn('jump', c.fid + ':' + c.line + ':cm', 'lnk', '#' + c.n + ' <code class="ref">' + esc(base(byId[c.fid].path)) + ':' + c.line + '</code> ' + esc(c.title), 'all-' + c.key) +
+      btn('jump', c.outdated ? c.fid : c.fid + ':' + c.line + ':cm', 'lnk', '#' + c.n + ' <code class="ref">' + esc(base(byId[c.fid].path)) + ':' + c.line + '</code> ' + esc(c.title), 'all-' + c.key) +
       '<span class="stc ' + stateOf(c) + '">' + STN[stateOf(c)] + '</span></li>').join('') + ownRows + '</ol>' +
     '<label class="rbody"><span>' + (LOCAL ? 'Note for Claude (optional)' : 'Review summary, posted as the review body (optional)') + '</span><textarea class="draft rb" data-edit="__review" rows="3"' + (done ? ' readonly' : '') + '>' + esc(S.review) + '</textarea></label>' +
     '<div class="verdict" role="radiogroup" aria-label="Review verdict">' + EVENTS.map(([v, l]) => btn('event', v, 'vd' + (S.event === v ? ' on' : ''), l, 'ev-' + v, 'role="radio" aria-checked="' + (S.event === v) + '"' + (done ? ' disabled' : ''))).join('') +
@@ -258,6 +377,7 @@ const isNewOrGone = f => (f.diff || []).every(h => h.rows.every(r => r[0] === '+
 /* hidden unchanged lines before hunk 0, between hunks, and after the last hunk, in new-file numbering */
 function gaps(f) {
   const H = f.diff || [], sp = H.map(hunkSpan), lines = S.ft[f.id] && S.ft[f.id].lines, out = [];
+  if (!H.length) return out;  // a file the PR no longer changes has no hunks to place context around
   for (let g = 0; g <= H.length; g++) {
     const a = g === 0 ? 1 : sp[g - 1].ne + 1, b = g < H.length ? sp[g].ns - 1 : (lines ? lines.length : Infinity);
     const off = g < H.length ? sp[g].os - sp[g].ns : sp[g - 1].oe - sp[g - 1].ne;
@@ -283,9 +403,14 @@ function gapView(f, g, G) {
   return rows + bar + tail;
 }
 
+const outBox = c => '<div class="cm min ' + c.sev + '" id="cm-' + c.key + '" role="group" aria-label="Outdated draft ' + c.n + '"><div class="ch"><b>#' + c.n + '</b>' + sevChip(c.sev) + '<span class="ct">' + esc(c.title) + '</span><span class="stc outdated">Outdated</span></div>' +
+  '<p class="ro">Was on line ' + c.was + '. Its text and your edits are kept.</p><div class="md">' + md(txt(c)) + '</div></div>';
+const outOwn = o => '<div class="cm own min" id="cm-' + o.key + '" role="group" aria-label="Your outdated comment"><div class="ch"><span class="chip you-chip">You</span><span class="ct">' + esc(ownLabel(o)) + '</span><span class="stc outdated">Outdated</span></div>' +
+  '<p class="ro">Your text is kept.</p><div class="md">' + md(o.body || '(empty)') + '</div>' + (S.reviewUrl ? '' : btn('owndel', o.key, 'btn sm', 'Delete', 'odel-' + o.key)) + '</div>';
+
 function diffView(f) {
   const cms = cmOf(f.id), ths = thOf(f), placed = new Set(), G = gaps(f), H = f.diff || [];
-  const own = S.own.filter(o => o.fid === f.id);
+  const own = S.own.filter(o => o.fid === f.id && !o.outdated), lost = lostOf(f.id), lostOwn = S.own.filter(o => o.fid === f.id && o.outdated);
   const at = (side, ln) => ln === '' ? [] : ths.filter(t => t.line === ln && (t.side === 'LEFT') === (side === 'LEFT'));
   const picked = (h, i) => own.some(o => o.kind === 'line' && o.h === h && i >= o.lo && i <= o.hi);
   let body = '';
@@ -307,6 +432,7 @@ function diffView(f) {
   const loose = ths.filter(x => !placed.has(x)), files = own.filter(o => o.kind === 'file');
   return (files.length ? '<div class="fcm">' + files.map(ownBox).join('') + '</div>' : '') +
     (loose.length ? '<div class="loose"><p class="ro">' + loose.length + ' ' + (LOCAL ? 'earlier comment' : 'existing thread') + (loose.length === 1 ? '' : 's') + ' on this file not on a line shown below</p>' + loose.map(x => thBox(x, true)).join('') + '</div>' : '') +
+    (lost.length + lostOwn.length ? '<div class="loose"><p class="ro">' + (lost.length + lostOwn.length) + ' outdated: the line ' + (lost.length + lostOwn.length === 1 ? 'it was' : 'they were') + ' about changed or is gone. Kept here, not posted.</p>' + lost.map(outBox).join('') + lostOwn.map(outOwn).join('') + '</div>' : '') +
     '<div class="diff" role="group" aria-label="Diff of ' + esc(f.path) + '"><div class="dgi">' + body + '</div></div>';
 }
 
@@ -316,7 +442,7 @@ function fileView(f) {
   return '<section class="file" id="file-' + f.id + '" aria-label="' + esc(f.path) + '"><div class="fhd">' +
     btn('toggle', f.id, 'chev', col ? '&#9656;' : '&#9662;', 'tog-' + f.id, 'aria-expanded="' + !col + '" aria-label="' + (col ? 'Expand ' : 'Collapse ') + esc(f.path) + '"') +
     '<span class="ord"><span>' + (idxOf(f.id) + 1) + '</span></span><span class="path">' + esc(f.path) + '</span>' + stat(f) +
-    (f.generated ? '<span class="chip">generated</span>' : '') + roundBadge(f) + sevBadges(f.id) + ownBadge(f.id) + (thOf(f).length ? '<span class="chip th-chip">' + thOf(f).length + ' existing thread' + (thOf(f).length === 1 ? '' : 's') + '</span>' : '') +
+    (f.generated ? '<span class="chip">generated</span>' : '') + goneBadge(f) + roundBadge(f) + sevBadges(f.id) + ownBadge(f.id) + (thOf(f).length ? '<span class="chip th-chip">' + thOf(f).length + ' existing thread' + (thOf(f).length === 1 ? '' : 's') + '</span>' : '') +
     (S.reviewUrl ? '' : btn('ownfile', f.id, 'btn sm', 'Comment on file', 'of-' + f.id)) +
     btn('viewed', f.id, 'viewed' + (v ? ' on' : ''), (v ? '&#9745;' : '&#9744;') + ' Viewed', 'viewed-' + f.id, 'aria-pressed="' + v + '"') + '</div>' +
     (col ? (f.generated && !v ? '<p class="gen">Generated file, collapsed. Expand to read it.</p>' : '') : note(f) + diffView(f)) + '</section>';
@@ -329,7 +455,7 @@ function orphanView() {
 }
 
 function view() {
-  return '<div class="wrap">' + header() + '<div class="layout">' + sidebar() + '<div class="stack">' + focusView() + reviewBar() + orphanView() + mapView() + FILES.map(fileView).join('') + '</div></div></div>';
+  return '<div class="wrap">' + header() + '<div class="layout">' + sidebar() + '<div class="stack"><div id="livebar" aria-live="polite">' + liveBar() + '</div>' + focusView() + reviewBar() + orphanView() + mapView() + FILES.map(fileView).join('') + '</div></div></div>';
 }
 
 /* ---------- actions ---------- */
@@ -386,6 +512,14 @@ function act(a, id) {
   else if (a === 'desc') { S.desc = !S.desc; }
   else if (a === 'onlyround') { S.onlyRound = !S.onlyRound; }
   else if (a === 'ready') { S.ready = !S.ready; }
+  else if (a === 'refresh') { doRefresh(); return; }
+  else if (a === 'reload') { location.reload(); return; }
+  else if (a === 'pill') { if (S.dot) { S.dot = false; S.pillOpen = true; } else S.pillOpen = !S.pillOpen; }
+  else if (a === 'dismissnote') { if (S.upd && S.upd.changed && !S.liveErr) S.dot = true; S.liveErr = ''; S.pillOpen = false; }
+  else if (a === 'rjump') {
+    S.refreshed = null; const c = CM.find(x => x.outdated), o = S.own.find(x => x.outdated), fid = c ? c.fid : o && o.fid;
+    if (fid) { S.cur = fid; S.collapsed.delete(fid); scrollTo = 'cm-' + (c ? c.key : o.key); } else scrollTo = 'sec-review';
+  }
   else if (a === 'expand') {
     const [fid, g, dir] = id.split('|');
     if (!S.ft[fid]) { S.busy = 'file'; loadFile(fid).then(() => { delete S.err['file-' + fid]; expand(fid, +g, dir); }).catch(e => { S.err['file-' + fid] = e.message; }).then(() => { S.busy = ''; render(); }); return; }
@@ -407,7 +541,7 @@ function payload() {
   const p = pending(), op = ownPending();
   const lineOwn = op.filter(o => o.kind === 'line').map(o => ({source: 'you', key: o.key, path: byId[o.fid].path, line: o.end.line, side: o.end.side,
     ...(o.start.line !== o.end.line || o.start.side !== o.end.side ? {start_line: o.start.line, start_side: o.start.side} : {}), body: o.body}));
-  return {event: S.event, ready: S.ready, body: S.review,
+  return {event: S.event, ready: S.ready, gen: S.gen, body: S.review,
     comments: p.map(c => ({source: 'claude', key: c.key, title: c.title, path: byId[c.fid].path, line: c.line, side: 'RIGHT', body: txt(c)})).concat(lineOwn),
     files: op.filter(o => o.kind === 'file').map(o => ({path: byId[o.fid].path, body: o.body})),
     replies: op.filter(o => o.kind === 'reply').map(o => ({thread: o.thread, body: o.body})),
@@ -490,6 +624,7 @@ function render() {
   document.getElementById('status').textContent = S.status; S.status = '';
   persist();
   drawEdges();
+  paintLive();
 }
 document.addEventListener('input', e => {
   const k = e.target.dataset && e.target.dataset.edit; if (!k) return;
@@ -503,3 +638,8 @@ window.addEventListener('resize', drawEdges);
 if (document.fonts && document.fonts.ready) document.fonts.ready.then(drawEdges);
 document.title = D.title + (D.ref ? ' (' + D.ref + ')' : '') + ' - walkthrough';
 render();
+if (restoreAt) {  // back to the same place in the same file, once layout and fonts have settled
+  const back = () => { const el = document.getElementById(restoreAt.id); if (el) window.scrollTo(0, el.getBoundingClientRect().top + scrollY + restoreAt.off); };
+  back(); if (document.fonts && document.fonts.ready) document.fonts.ready.then(back);
+}
+if (LV && LIVE) { setInterval(poll, 45000); document.addEventListener('visibilitychange', poll); setTimeout(poll, 2000); }

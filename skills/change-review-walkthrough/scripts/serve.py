@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Usage: serve.py data.json change.diff [--round round.diff] [--port 8765] [--dry-run]
        serve.py data.json change.diff --local <repo> [--round round.diff] [--port 8765]
+       serve.py --refresh data.json [--port 8765]
        serve.py --stop [--port 8765]
 One shared review hub on 127.0.0.1 serves every walkthrough, each at its own /r/<id>/ URL, with an
 index of all of them at /. The first call starts the hub and keeps running; later calls add their
 walkthrough to the running hub, print its URL and exit. Adding the same data.json again replaces
-that walkthrough at the same URL. Remove on the index takes one off the list, and Clear all
+that walkthrough at the same URL. --refresh re-reads a PR walkthrough's diff, description and threads
+from GitHub (the page offers the same button when the PR moves), keeping every draft and comment: a
+draft whose line no longer exists is marked outdated, never dropped. Remove on the index takes one off the list, and Clear all
 submitted takes every submitted one off; their files stay on disk. --stop stops the hub.
 Your edits, decisions and own comments are saved next to data.json, so a reload loses nothing.
 PR mode (data.json has a GitHub PR url): uses the gh CLI and your gh login (no token in the page)
@@ -14,7 +17,7 @@ approve as one review, plus file comments and thread replies, after a confirm in
 --dry-run prints instead of posting and keeps its saved state in a separate file.
 Local mode (--local): expands context from the working tree, and Submit writes feedback.json next
 to data.json, so whoever added the walkthrough can read the feedback and act on it."""
-import html, json, os, pathlib, re, secrets, subprocess, sys, tempfile, threading, urllib.error, urllib.request
+import copy, html, json, os, pathlib, re, secrets, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from render import load, parse_diff, render
@@ -34,6 +37,34 @@ def plain(body):
     body = re.sub(r"<br\s*/?>", "\n", body, flags=re.I)
     body = html.unescape(re.sub(r"<[^>]+>", "", body))
     return re.sub(r"\n{3,}", "\n\n", body).strip()
+
+
+def line_map(old_hunks, new_hunks):
+    """Where each line of one file's old diff sits in its new diff: {"R:72": 75, "L:10": None, ...}. R is the new side
+    of the diff and L the old side; None means the line is gone or changed. A line follows its code and its
+    neighbours, so a comment stays on the line it was about even when other edits shift the numbers."""
+    def seq(hunks, side):
+        rows = [(r[3] if side == "R" else r[2], r[1]) for h in hunks for r in h["rows"] if r[0] != ("-" if side == "R" else "+")]
+        return [(ln, code, rows[i - 1][1] if i and rows[i - 1][0] == ln - 1 else None,
+                 rows[i + 1][1] if i + 1 < len(rows) and rows[i + 1][0] == ln + 1 else None) for i, (ln, code) in enumerate(rows)]
+    out = {}
+    for side in "RL":
+        by_code = {}
+        for row in seq(new_hunks, side):
+            by_code.setdefault(row[1], []).append(row)
+        for ln, code, prev, nxt in seq(old_hunks, side):
+            cands = by_code.get(code, [])
+            pick = ([c for c in cands if (c[2], c[3]) == (prev, nxt)]
+                    or [c for c in cands if (prev is not None and c[2] == prev) or (nxt is not None and c[3] == nxt)]
+                    or (cands if len(cands) == 1 and len(code.strip()) > 3 else []))
+            out[f"{side}:{ln}"] = min(pick, key=lambda c: abs(c[0] - ln))[0] if pick else None
+    return out
+
+
+def commits_after(pr, sha):
+    """How many commits of the PR come after sha, or None when sha is no longer in it (a force push)."""
+    oids = [c["oid"] for c in pr.get("commits", [])]
+    return len(oids) - oids.index(sha) - 1 if sha in oids else None
 
 
 class Review:
@@ -82,9 +113,14 @@ class Review:
         self.thread_ids = {str(t.get("id")) for t in data.get("threads", [])}
         self.resolvable = {str(t["id"]): t["node"] for t in data.get("threads", []) if t.get("mine") and t.get("node") and not t.get("resolved")}
         data["post"] = {"token": self.token, "repo": self.repo or "", "number": self.number or "", "dry": dry}
+        self.gen, self.maps, self.new_ids, self.watch, self.watch_lock = 0, [], {}, {"at": 0, "res": None}, threading.Lock()
+        if self.repo:
+            self.written = self.file_ref  # the head the walkthrough was written against; refreshes re-anchor from it
+            data["live"] = {"written": self.written[:8], "head": self.written[:8], "behind": 0, "gen": 0, "maps": []}
         self.data = data
         self.file_cache = {}
         render(data, self.diff_text, self.round_text)  # fail now, not on the first page load
+        self.base_data, self.base_diff, self.base_round = copy.deepcopy(data), self.diff, self.round_text
 
     def where(self):
         if self.local_repo:
@@ -117,10 +153,12 @@ class Review:
         tmp.write_text(json.dumps(s, ensure_ascii=False, indent=1))
         tmp.replace(self.state_path)
 
-    def fetch_threads(self):
+    def fetch_threads(self, strict=False):
         repo, number = self.repo, self.number
         r = gh("api", "--paginate", "--slurp", f"repos/{repo}/pulls/{number}/comments?per_page=100")
         if r.returncode:
+            if strict:
+                raise ReviewError("gh could not read the PR threads: " + r.stderr.strip())
             print("warning: could not read existing PR threads: " + r.stderr.strip())
             return []
         raw = [c for page in json.loads(r.stdout) for c in page]
@@ -129,7 +167,7 @@ class Review:
             root = c.get("in_reply_to_id") or c["id"]
             t = roots.setdefault(root, {"id": str(root), "path": c["path"], "side": c.get("side") or "RIGHT", "line": c.get("line"),
                                         "original_line": c.get("original_line"), "url": c["html_url"], "comments": []})
-            t["comments"].append({"author": (c.get("user") or {}).get("login", "?"), "at": c["created_at"][:10],
+            t["comments"].append({"id": c["id"], "author": (c.get("user") or {}).get("login", "?"), "at": c["created_at"][:10],
                                   "body": plain(c["body"]), "url": c["html_url"]})
         out = list(roots.values())
         me = gh("api", "user", "--jq", ".login")
@@ -158,6 +196,112 @@ class Review:
                 t["node"], t["resolved"] = n["id"], n["isResolved"]
             t["mine"] = bool(me) and t["comments"][0]["author"] == me
         return out
+
+    def view_pr(self):
+        r = gh("pr", "view", self.number, "--repo", self.repo, "--json", "headRefOid,body,commits")
+        if r.returncode:
+            raise ReviewError("gh could not read the PR: " + r.stderr.strip())
+        return json.loads(r.stdout)
+
+    def status(self):
+        """What changed on GitHub since this page was built. Several open tabs share one read for 20 seconds."""
+        if self.local_repo:
+            return {"changed": False, "gen": self.gen}
+        with self.watch_lock:
+            if self.watch["res"] and time.monotonic() - self.watch["at"] < 20:
+                return self.watch["res"]
+            pr = self.view_pr()
+            moved = pr["headRefOid"] != self.file_ref
+            known = {c.get("id") for t in self.data.get("threads", []) for c in t["comments"]}
+            r = gh("api", "--paginate", "--slurp", f"repos/{self.repo}/pulls/{self.number}/comments?per_page=100")
+            fresh = 0 if r.returncode else len({c["id"] for page in json.loads(r.stdout) for c in page} - known)
+            body = plain(pr.get("body") or "") != self.data.get("pr_body", "")
+            res = {"gen": self.gen, "head": pr["headRefOid"][:8], "moved": moved, "behind": commits_after(pr, self.file_ref) if moved else 0,
+                   "body": body, "comments": fresh, "changed": moved or body or fresh > 0}
+            self.watch = {"at": time.monotonic(), "res": res}
+            return res
+
+    def refresh(self):
+        """Re-reads the PR's diff, description and threads and re-anchors the walkthrough on them. Nothing a person
+        wrote is touched: Claude's drafts keep their text, edits and decisions, your own comments keep theirs, and
+        a draft whose line no longer exists is marked outdated instead of dropped. Anchors are re-derived from the
+        walkthrough as first built, so the result does not depend on how many refreshes came before."""
+        if self.local_repo:
+            raise ReviewError("only PR walkthroughs can refresh")
+        with self.lock:
+            if self.read_state().get("submitted"):
+                raise ReviewError("a review was already submitted for this walkthrough")
+            for _ in range(3):
+                pr = self.view_pr()
+                d = gh("pr", "diff", self.number, "--repo", self.repo, "--color=never")
+                if d.returncode:
+                    raise ReviewError("gh could not read the PR diff: " + d.stderr.strip())
+                if self.view_pr()["headRefOid"] == pr["headRefOid"]:
+                    break
+            else:
+                raise ReviewError("the PR kept changing while it was read; try again")
+            head, text, new = pr["headRefOid"], d.stdout, parse_diff(d.stdout)
+            if not text.strip():
+                raise ReviewError("the PR diff is now empty")
+            data = copy.deepcopy(self.base_data)
+            data["threads"], data["pr_body"] = self.fetch_threads(strict=True), plain(pr.get("body") or "")
+            known = {f["path"] for f in data["files"]}
+            anchor = {p: line_map(self.base_diff.get(p, []), new.get(p, [])) for p in known}
+            for f in data["files"]:
+                if f["path"] not in new:
+                    f["gone"] = True
+                for c in f.get("comments", []):
+                    to = anchor[f["path"]].get(f"R:{c['line']}")
+                    if to is None:
+                        c["outdated"], c["was"] = True, c["line"]
+                    else:
+                        c["line"] = to
+            for x in data.get("focus", []):
+                m = anchor.get(next((f["path"] for f in data["files"] if f["id"] == x["file"]), ""), {})
+                to = m.get(f"R:{x['line']}")
+                if to is None:
+                    x["outdated"] = True
+                else:
+                    x["line"] = to
+                    if "lines" in x:
+                        x["lines"] = [m[k] for k in (f"R:{n}" for n in x["lines"]) if m.get(k) is not None]
+            added = [p for p in new if p not in known]
+            for p in added:
+                data["files"].append({"id": self.new_ids.setdefault(p, f"n{len(self.new_ids) + 1}"), "path": p, "group": "_new", "deps": [],
+                                      "generated": False, "what": "Added to the PR after this walkthrough was written.",
+                                      "why": "It has no walkthrough notes. Read it from the diff.", "added": [], "lost": [], "checks": [], "comments": []})
+            if added:
+                data["groups"] = data.get("groups", []) + [{"id": "_new", "name": "Added after the walkthrough"}]
+            behind = commits_after(pr, self.written) if head != self.written else 0
+            round_text = self.base_round
+            if head != self.written:
+                cmp = gh("api", "-H", "Accept: application/vnd.github.diff", f"repos/{self.repo}/compare/{self.written}...{head}")
+                round_text = cmp.stdout if not cmp.returncode and cmp.stdout.strip() else None
+                n = "new commits" if behind is None else f"{behind} new commit{'s' if behind != 1 else ''}"
+                data["round"] = {"label": f"Updated to {head[:8]}", "note": f"{n} since the walkthrough was written at {self.written[:8]}"
+                                 + ("" if round_text else "; the changed lines could not be marked")}
+            moved = {}
+            for p in set(self.diff) | set(new):
+                m = {k: v for k, v in line_map(self.diff.get(p, []), new.get(p, [])).items() if v != int(k[2:])}
+                if m:
+                    moved[p] = m
+            gen = self.gen + 1
+            maps = self.maps + [{"gen": gen, "files": moved}]
+            data["live"] = {"written": self.written[:8], "head": head[:8], "behind": behind, "gen": gen, "maps": maps}
+            try:
+                render(data, text, round_text)  # nothing changes unless the refreshed page renders
+            except SystemExit as e:
+                raise ReviewError(f"the refreshed walkthrough does not render: {e}")
+            self.data, self.diff_text, self.diff, self.round_text, self.gen, self.maps = data, text, new, round_text, gen, maps
+            self.allowed = {(f["path"], c["line"]) for f in data["files"] for c in f.get("comments", []) if not c.get("outdated")}
+            self.paths = {f["path"] for f in data["files"] if not f.get("gone")}
+            self.rows = {p: self.row_index(p) for p in self.paths}
+            self.thread_ids = {str(t.get("id")) for t in data["threads"]}
+            self.resolvable = {str(t["id"]): t["node"] for t in data["threads"] if t.get("mine") and t.get("node") and not t.get("resolved")}
+            self.file_cache, self.file_ref = {}, head
+            if not self.dry:
+                self.head = head
+            self.watch = {"at": 0, "res": None}
 
     def file_lines(self, path):
         """The changed file as it is now: the PR head, or the local working tree."""
@@ -231,10 +375,14 @@ class Review:
         return render({**self.data, "saved": saved}, self.diff_text, self.round_text)
 
     def save_page(self, req):
+        """False when the page was built before the last refresh: its anchors are old, so it must not overwrite the saved ones."""
         with self.lock:
+            if int(req.get("gen") or 0) != self.gen:
+                return False
             s = self.read_state()
-            s["page"] = {k: req.get(k) for k in ("edits", "dec", "review", "event", "viewed", "own", "nid", "ready", "res")}
+            s["page"] = {k: req.get(k) for k in ("edits", "dec", "review", "event", "viewed", "own", "nid", "ready", "res", "gen")}
             self.write_state(s)
+            return True
 
     def submit(self, req):
         """Returns (http status, response body)."""
@@ -242,6 +390,14 @@ class Review:
         with self.lock:
             if self.read_state().get("submitted"):
                 return 409, {"error": "a review was already submitted for this walkthrough"}
+            if int(req.get("gen") or 0) != self.gen:
+                return 409, {"error": "this page is out of date because the walkthrough was refreshed; reload it"}
+            if self.repo and not self.dry:
+                try:
+                    if self.view_pr()["headRefOid"] != self.file_ref:
+                        return 409, {"error": "the PR has new commits since this page was built; refresh the walkthrough first, your drafts are kept"}
+                except ReviewError as e:
+                    return 502, {"error": str(e)}
             try:
                 event, body, cs, files, replies, resolves = self.check_review(req)
             except (KeyError, TypeError, ValueError) as e:
@@ -317,6 +473,10 @@ class Hub:
                     rid = f"{base}-{n}"
             self.reviews[rid] = review
         return rid, f"http://127.0.0.1:{self.port}/r/{rid}/"
+
+    def find(self, data_path):
+        with self.lock:
+            return next((r for r in self.reviews.values() if r.data_path == data_path), None)
 
     def remove(self, rid):
         """Drops a walkthrough from the hub. Its data, saved drafts and feedback stay on disk."""
@@ -482,7 +642,7 @@ def make_handler(hub):
             return self.headers.get("Host") in (f"127.0.0.1:{hub.port}", f"localhost:{hub.port}")
 
         def route(self):
-            m = re.fullmatch(r"/r/([A-Za-z0-9._-]+)(/(review|state|file)?)?", self.path.split("?")[0])
+            m = re.fullmatch(r"/r/([A-Za-z0-9._-]+)(/(review|state|file|status|refresh)?)?", self.path.split("?")[0])
             return (m.group(1), m.group(2), m.group(3)) if m else (None, None, None)
 
         def do_GET(self):
@@ -520,13 +680,22 @@ def make_handler(hub):
                 if not isinstance(req, dict) or not hub.remove(str(req.get("id", ""))):
                     return self.send(404, {"error": "no such walkthrough"})
                 return self.send(200, {"removed": 1})
-            if self.path in ("/hub/add", "/hub/stop"):
+            if self.path in ("/hub/add", "/hub/stop", "/hub/refresh"):
                 if not secrets.compare_digest(self.headers.get("X-Hub-Token", ""), hub.token):
                     return self.send(403, {"error": "forbidden"})
                 if self.path == "/hub/stop":
                     self.send(200, {"ok": True})
                     return threading.Thread(target=self.server.shutdown, daemon=True).start()
                 req = self.body()
+                if self.path == "/hub/refresh":
+                    review = hub.find(str((req or {}).get("data", "")))
+                    if not review:
+                        return self.send(404, {"error": "that walkthrough is not on the running hub; add it with serve.py first"})
+                    try:
+                        review.refresh()
+                    except ReviewError as e:
+                        return self.send(409, {"error": str(e)})
+                    return self.send(200, {"gen": review.gen, "head": review.file_ref[:8], "where": review.where()})
                 if not isinstance(req, dict) or not req.get("data") or not req.get("diff"):
                     return self.send(400, {"error": "bad request"})
                 try:
@@ -547,8 +716,17 @@ def make_handler(hub):
             if not isinstance(req, dict):
                 return self.send(400, {"error": "bad request"})
             if action == "state":
-                review.save_page(req)
+                if not review.save_page(req):
+                    return self.send(409, {"error": "this page is out of date; reload it"})
                 return self.send(200, {"ok": True})
+            if action in ("status", "refresh"):
+                try:
+                    if action == "refresh":
+                        review.refresh()
+                        return self.send(200, {"gen": review.gen})
+                    return self.send(200, review.status())
+                except ReviewError as e:
+                    return self.send(409 if action == "refresh" else 502, {"error": str(e)})
             if action == "file":
                 try:
                     return self.send(200, {"lines": review.file_lines(str(req.get("path", "")))})
@@ -568,6 +746,17 @@ def main():
         if not r or r[0] != 200:
             sys.exit(f"No review hub of yours answered on port {port}.")
         print("Stopped the review hub.")
+        return
+    if "--refresh" in args:
+        pos = [a for i, a in enumerate(args) if not a.startswith("--") and (i == 0 or args[i - 1] != "--port")]
+        if len(pos) != 1:
+            sys.exit(__doc__)
+        r = call_hub(port, "/hub/refresh", {"data": str(pathlib.Path(pos[0]).resolve())}, read_hub_token(port))
+        if not r:
+            sys.exit(f"No review hub of yours answered on port {port}.")
+        if r[0] != 200:
+            sys.exit(r[1].get("error") or f"the review hub on port {port} refused the refresh ({r[0]})")
+        print(f"Refreshed {r[1]['where']} to head {r[1]['head']}; drafts and comments kept.")
         return
     flags = {"--port", "--local", "--round"}
     pos = [a for i, a in enumerate(args) if not a.startswith("--") and (i == 0 or args[i - 1] not in flags)]

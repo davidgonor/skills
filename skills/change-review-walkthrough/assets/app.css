@@ -250,3 +250,21 @@ a.stc{text-decoration:none}a.stc:hover{background:var(--hover)}
 .desc{margin-top:14px;max-height:60vh;overflow:auto}
 .rndf{margin:0 0 10px}
 .rdy{margin-left:12px}
+/* the PR moving under an open review */
+.live{border-color:#e0a100;display:grid;gap:6px;justify-items:start}
+.live p{margin:0}
+.stc.outdated{border:1px dashed #e0a100;color:var(--s-question)}
+/* the PR-moved notice: an edge tab in the page's right margin (the wrap pads 20px, 16px when narrow), so nothing shifts and no control is covered */
+.nE{position:fixed;right:0;top:42%;z-index:50;display:flex;align-items:flex-start;gap:6px}.nE[hidden]{display:none}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#e0a100;margin-right:2px}.dot.ok{background:var(--add)}
+.nE-tab{writing-mode:vertical-rl;font:600 12px/1 var(--sans);background:var(--panel);color:var(--ink);border:1px solid #e0a100;border-right:0;padding:12px 4px;width:20px;box-sizing:content-box;white-space:nowrap;animation:nEin .3s ease-out}
+.nE-tab.ok{border-color:var(--add);color:var(--add)}
+.nE-tab.out{transform:translateX(120%);transition:transform .4s}
+@keyframes nEin{from{transform:translateX(100%)}to{transform:none}}
+@media (max-width:820px){.nE-tab{width:16px}}
+.nE-card{display:grid;gap:8px;background:var(--panel);border:1px solid #e0a100;box-shadow:0 6px 24px rgba(0,0,0,.28);padding:12px 14px;max-width:320px}.nE-card p{margin:0}.nE-card .acts{display:flex;gap:8px}
+/* Dismissed: the tab folds into a dot in the margin. It stays until a refresh, and pulses once when more changes arrive. */
+.nE-dot{width:16px;height:16px;box-sizing:border-box;border-radius:50%;border:1px solid #e0a100;background:var(--panel);color:var(--ink);font:700 9px/1 var(--sans);padding:0;margin:0 2px 0 0;display:grid;place-items:center}
+.nE-dot.p0{animation:dotPulse .7s ease-out 1}.nE-dot.p1{animation:dotPulse2 .7s ease-out 1}
+@keyframes dotPulse{0%{box-shadow:0 0 0 0 rgba(224,161,0,.8)}100%{box-shadow:0 0 0 9px rgba(224,161,0,0)}}
+@keyframes dotPulse2{0%{box-shadow:0 0 0 0 rgba(224,161,0,.8)}100%{box-shadow:0 0 0 9px rgba(224,161,0,0)}}

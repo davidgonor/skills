@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /* Usage: node smoke.js page.html
-   Runs the page's script against a stub DOM in seven modes (static, served PR, saved state, existing
+   Runs the page's script against a stub DOM in eight modes (static, served PR, saved state, a PR that moved, existing
    threads, local changes, a later round, expanded context), fires every action on every file, focus
    item, draft and comment of your own, and fails on any exception or on broken output such as
    "undefined" or a missing section. No dependencies. */
@@ -20,11 +20,11 @@ function run(mode, data, extra) {
       createElement: () => ({style: {}, select() {}, remove() {}}), body: {appendChild() {}}, execCommand() {}},
     window: {addEventListener() {}, scrollTo() {}, scrollY: 0, isSecureContext: false},
     navigator: {}, localStorage: {getItem: () => null, setItem() {}},
-    setTimeout: () => 0, clearTimeout() {}, confirm: () => false, fetch: () => Promise.resolve({ok: true, json: () => ({})}),
+    setTimeout: () => 0, setInterval: () => 0, clearTimeout() {}, confirm: () => false, fetch: () => Promise.resolve({ok: true, json: () => ({})}),
   };
   ctx.window.document = ctx.document;
   const probe = `
-    const page = () => document.getElementById('root').innerHTML; const initial = page(); const out = [];
+    const page = () => document.getElementById('root').innerHTML; const initial = page(); const out = []; const ownAtLoad = S.own.map(o => [o.key, !!o.outdated, o.end ? o.end.line : 0]);
     const step = (a, id) => { try { act(a, id); out.push(page()); } catch (e) { throw new Error(a + ' ' + id + ': ' + e.message); } };
     ${extra || ''}
     FILES.forEach(f => { step('jump', f.id); step('mapsel', f.id); step('toggle', f.id); step('toggle', f.id); });
@@ -33,7 +33,7 @@ function run(mode, data, extra) {
     /* your own comments: a range in every file's first hunk, a whole-file comment, a reply on every thread */
     FILES.forEach(f => { const h = (f.diff || [])[0]; if (h) step('ownrange', f.id + '|0|0|' + Math.min(2, h.rows.length - 1)); step('ownfile', f.id); });
     THREADS.forEach(t => { step('reply', t.id); step('thopen', t.id); step('thopen', t.id); });
-    const ownCount = S.own.length, ownRendered = (page().match(/class="cm own /g) || []).length;
+    const ownCount = S.own.filter(o => !o.outdated).length, ownRendered = (page().match(/class="cm own (?!min)/g) || []).length;
     S.own.forEach(o => { o.body = 'see \`x\` and **this**'; step('pv', o.key + ':1'); step('pv', o.key + ':0'); step('ownunapprove', o.key); step('ownapprove', o.key); step('jumpown', o.key); });
     let prevHtml = ''; if (S.own[0]) { step('pv', S.own[0].key + ':1'); prevHtml = page(); step('pv', S.own[0].key + ':0'); }
     const withOwn = page(), pay = payload();
@@ -43,7 +43,7 @@ function run(mode, data, extra) {
     step('desc', ''); step('desc', ''); step('onlyround', ''); step('onlyround', ''); step('copyall', '');
     FILES.forEach(f => { step('viewed', f.id); step('viewed', f.id); });
     FILES.forEach(f => { if (S.viewed.has(f.id)) step('viewed', f.id); });
-    ({first: initial, all: out, withOwn, prevHtml, pay, n: {files: FILES.length, cm: CM.length, focus: FOCUS.length, threads: THREADS.length, live: LIVE, local: LOCAL, ownCount, ownRendered, ownLeft: S.own.length, expandable: FILES.some(f => (f.diff || []).length && !isNewOrGone(f))}});`;
+    ({first: initial, all: out, withOwn, prevHtml, pay, ownAtLoad, n: {files: FILES.length, cm: CM.length, focus: FOCUS.length, threads: THREADS.length, live: LIVE, local: LOCAL, ownCount, ownRendered, ownLeft: S.own.length, expandable: FILES.some(f => (f.diff || []).length && !isNewOrGone(f))}});`;
   let r;
   try { r = vm.runInNewContext(app + '\n' + probe, ctx, {filename: 'app.js'}); }
   catch (e) { check(mode + ' runs', false, e.message); return; }
@@ -64,7 +64,7 @@ function run(mode, data, extra) {
   const lines = r.pay.comments.filter(c => c.source === 'you');
   check(mode + ' payload carries your comments', lines.length + r.pay.files.length + r.pay.replies.length === r.n.ownCount, JSON.stringify({lines: lines.length, files: r.pay.files.length, replies: r.pay.replies.length}));
   check(mode + ' ranges carry a start line', lines.every(c => c.start_line == null || c.start_line !== c.line || c.start_side !== c.side));
-  return {first: r.first, last, withOwn: r.withOwn, n: r.n};
+  return {first: r.first, last, withOwn: r.withOwn, n: r.n, pay: r.pay, ownAtLoad: r.ownAtLoad};
 }
 
 const clone = () => JSON.parse(JSON.stringify(base));
@@ -89,6 +89,24 @@ if (s) {
   check('saved: submit disabled after a submitted review', /data-act="submit"[^>]*disabled/.test(s.first));
 }
 
+/* a PR that moved under an open review: an outdated draft, a file the PR dropped, your own comments carried or outdated */
+const mv = live(clone()), mf = mv.files.find(f => (f.comments || []).length && (f.diff || []).length), gone = mv.files.find(f => f !== mf);
+const rows = mf.diff[0].rows.filter(r => r[0] !== '-'), keep = rows[0], lose = rows[1];
+mf.comments[0].outdated = true; mf.comments[0].was = mf.comments[0].line;
+gone.gone = true; gone.diff = []; gone.add = gone.del = 0;
+(gone.comments || []).forEach(c => { c.outdated = true; c.was = c.line; });
+mv.live = {written: 'aaaaaaaa', head: 'bbbbbbbb', behind: 2, gen: 1, maps: [{gen: 1, files: {[mf.path]: {['R:' + lose[3]]: null}}}]};
+const own = (r, key) => ({kind: 'line', fid: mf.id, h: 0, lo: mf.diff[0].rows.indexOf(r), hi: mf.diff[0].rows.indexOf(r), start: {side: 'RIGHT', line: r[3]}, end: {side: 'RIGHT', line: r[3]}, key, body: 'mine ' + key, dec: 'approved'});
+mv.saved = {dec: {}, edits: {}, review: '', event: 'COMMENT', viewed: [], posted: [], gen: 0, nid: 2, own: [own(keep, 'u1'), own(lose, 'u2')]};
+const mr = run('moved PR', mv);
+if (mr) {
+  check('moved: outdated draft is labelled', mr.first.includes('stc outdated') && mr.first.includes('Was on line ' + mf.comments[0].was));
+  check('moved: outdated draft is never posted', !mr.pay.comments.some(c => c.key === mf.id + '.0'));
+  check('moved: own comment on a kept line is carried', JSON.stringify(mr.ownAtLoad.find(o => o[0] === 'u1')) === JSON.stringify(['u1', false, keep[3]]));
+  check('moved: own comment on a changed line is outdated', JSON.stringify(mr.ownAtLoad.find(o => o[0] === 'u2')) === JSON.stringify(['u2', true, lose[3]]));
+  check('moved: refresh notice names both heads', mr.first.includes('aaaaaaaa') && mr.first.includes('bbbbbbbb'));
+  check('moved: dropped file is labelled', mr.first.includes('no longer in the PR'));
+}
 const thr = live(clone()), f0 = thr.files.find(f => (f.comments || []).length) || thr.files[0];
 thr.threads = [
   {id: '101', path: f0.path, side: 'RIGHT', line: (f0.comments && f0.comments[0] ? f0.comments[0].line : 1), original_line: 1, url: 'https://example.test/t1', comments: [{author: 'a', at: '2026-01-01', body: 'x '.repeat(500), url: 'u'}]},
@@ -125,4 +143,4 @@ const ex = run('expanded context', live(clone()), `
 if (ex && ex.n.expandable) check('expand: context rows rendered', (ex.withOwn.match(/class="dr ctx"/g) || []).length > 0);
 
 if (failed) { console.error(failed + ' check(s) failed'); process.exit(1); }
-console.log('smoke ok: 7 modes, every action on ' + base.files.length + ' files, ' + keys.length + ' drafts, ' + (base.focus || []).length + ' focus items, own comments, replies, expand, rounds');
+console.log('smoke ok: 8 modes, every action on ' + base.files.length + ' files, ' + keys.length + ' drafts, ' + (base.focus || []).length + ' focus items, own comments, replies, expand, rounds');
