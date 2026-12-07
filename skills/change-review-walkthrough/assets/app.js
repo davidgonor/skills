@@ -30,7 +30,7 @@ const EVENTS = LOCAL ? [['QUESTIONS', 'Questions'], ['FIX', 'Fix these'], ['APPR
 
 const S = {cur: START.id, viewed: new Set(), collapsed: new Set(FILES.filter(f => f.generated).map(f => f.id)), edits: {}, dec: {}, event: LOCAL ? 'FIX' : 'COMMENT', ready: false,
   own: [], nid: 0, posted: {}, err: {}, busy: '', copied: '', flash: '', status: '', review: (D.review && D.review.body) || '', reviewUrl: '', reviewErr: '', reviewWarn: '',
-  pv: {}, thOpen: {}, cmc: {}, res: {}, desc: false, onlyRound: false, exp: {}, ft: {}, focusKey: '', gen: LV ? LV.gen : 0, upd: null, updSig: '', dismissSig: '', note: '', stale: false, liveErr: ''};
+  pv: {}, thOpen: {}, cmc: {}, res: {}, desc: false, onlyRound: false, exp: {}, ft: {}, focusKey: '', gen: LV ? LV.gen : 0, upd: null, updSig: '', dot: false, pulse: 0, note: '', stale: false, liveErr: ''};
 /* Restore saved edits, decisions and your own comments: from serve.py when served, else from this browser. */
 const STORE = 'walkthrough:' + (D.url || D.title) + ':' + ((D.review && D.review.head) || '') + ':' + (ROUND ? ROUND.label : '');
 const SAVED = D.saved || (() => { try { return JSON.parse(localStorage.getItem(STORE) || 'null'); } catch (e) { return null; } })();
@@ -189,9 +189,9 @@ function noticeModel() {
   if (!LV || !LIVE || S.reviewUrl || S.stale) return null;
   const u = S.upd;
   if (S.liveErr) return {kind: 'err', short: S.liveErr};
-  if (u && u.changed && S.dismissSig !== S.updSig) {
+  if (u && u.changed) {
     const bits = [u.moved ? (u.behind === null ? 'new commits (history was rewritten)' : u.behind + ' new commit' + (u.behind === 1 ? '' : 's')) : '', u.body ? 'description edited' : '', u.comments ? u.comments + ' new comment' + (u.comments === 1 ? '' : 's') : ''].filter(Boolean);
-    return {kind: 'changed', short: bits.join(', '), count: (u.behind || 0) + (u.comments || 0) + (u.body ? 1 : 0)};
+    return {kind: 'changed', short: bits.join(', '), count: (u.behind || 0) + (u.comments || 0) + (u.body ? 1 : 0), dot: S.dot};
   }
   return S.refreshed ? {kind: 'refreshed', r: S.refreshed} : null;
 }
@@ -202,18 +202,25 @@ function noticeHtml(m) {
     return r.outdated ? btn('rjump', '', 'nE-tab warn', '✓ Refreshed &middot; ' + r.outdated + ' outdated', 'rjump')
       : '<div class="nE-tab ok' + (S.rStage === 'retract' ? ' out' : '') + '"><i class="dot ok"></i> Refreshed to ' + esc(r.sha) + '</div>';
   }
+  /* Dismiss folds the tab into a dot that stays until a refresh; the dot counts changes and a click reopens the card. It never reloads the page. */
+  if (m.kind === 'changed' && m.dot) return btn('pill', '', 'nE-dot p' + (S.pulse % 2), String(m.count > 9 ? '9+' : m.count || '\u2022'), 'pill',
+    'aria-label="PR changed on GitHub, ' + m.count + ' change' + (m.count === 1 ? '' : 's') + '. Open to refresh or dismiss." title="PR changed: ' + esc(m.short) + '"');
   const card = S.pillOpen ? '<div class="nE-card">' + (m.kind === 'err' ? '<p class="perr">' + esc(m.short) + '</p>'
     : '<p><b>The PR changed on GitHub:</b> ' + esc(m.short) + '.</p><p class="ro">Refresh keeps your drafts and comments; one whose line changed is marked outdated, never deleted.</p>') +
     '<div class="acts">' + (m.kind === 'changed' ? btn('refresh', '', 'btn sm pri', S.busy === 'refresh' ? 'Refreshing...' : 'Refresh', 'refresh', S.busy ? 'disabled' : '') : '') +
-    btn('dismissnote', '', 'btn sm', 'Dismiss', 'tdis') + btn('pill', '', 'btn sm', 'Close', 'pillc') + '</div></div>' : '';
+    btn('dismissnote', '', 'btn sm', 'Dismiss', 'tdis') + '</div></div>' : '';
   return card + btn('pill', '', 'nE-tab', '<i class="dot"></i> ' + (m.kind === 'err' ? 'Refresh failed' : 'PR changed' + (m.count ? ' &middot; ' + m.count : '')), 'pill', 'aria-expanded="' + !!S.pillOpen + '"');
 }
 let toastShown = '', said = '';
 function paintLive() {
   const el = document.getElementById('livebar'); if (el) el.innerHTML = liveBar();
   const m = noticeModel(), t = document.getElementById('livetoast'), h = m ? noticeHtml(m) : '';
-  if (t && h !== toastShown) { toastShown = h; t.innerHTML = h; t.hidden = !h; }
-  const say = !m ? '' : m.kind === 'refreshed' ? refreshedText(m.r) : m.kind === 'err' ? m.short : 'PR changed on GitHub: ' + m.short + '. Open the PR changed tab to refresh.';
+  if (t && h !== toastShown) {
+    const had = t.contains && document.activeElement && t.contains(document.activeElement) ? document.activeElement.dataset.fk : null;
+    toastShown = h; t.innerHTML = h; t.hidden = !h;
+    if (had) { const n = t.querySelector('[data-fk="' + had + '"]'); if (n) n.focus({preventScroll: true}); }  // a repaint must not drop keyboard focus
+  }
+  const say = !m ? '' : m.kind === 'refreshed' ? refreshedText(m.r) : m.kind === 'err' ? m.short : (m.dot ? 'PR changed again: ' : 'PR changed on GitHub: ') + m.short + (m.dot ? '. The dot is still in the margin.' : '. Open the PR changed tab to refresh.');
   if (say !== said) { said = say; document.getElementById('status').textContent = say; }
   document.title = (m && m.kind === 'changed' ? '● ' : m && m.kind === 'refreshed' ? '✓ ' : '') + D.title + (D.ref ? ' (' + D.ref + ')' : '') + ' - walkthrough';
 }
@@ -249,7 +256,7 @@ async function poll() {
   try {
     const j = await call('status', {});
     if (j.gen !== S.gen) { S.stale = true; return paintLive(); }
-    if (JSON.stringify(j) !== S.updSig) { S.updSig = JSON.stringify(j); S.upd = j; paintLive(); }
+    if (JSON.stringify(j) !== S.updSig) { if (S.dot && j.changed) S.pulse++; S.updSig = JSON.stringify(j); S.upd = j; if (!j.changed) S.dot = false; paintLive(); }
   } catch (e) {}
 }
 
@@ -507,8 +514,8 @@ function act(a, id) {
   else if (a === 'ready') { S.ready = !S.ready; }
   else if (a === 'refresh') { doRefresh(); return; }
   else if (a === 'reload') { location.reload(); return; }
-  else if (a === 'pill') { S.pillOpen = !S.pillOpen; }
-  else if (a === 'dismissnote') { S.dismissSig = S.updSig; S.liveErr = ''; S.pillOpen = false; }
+  else if (a === 'pill') { if (S.dot) { S.dot = false; S.pillOpen = true; } else S.pillOpen = !S.pillOpen; }
+  else if (a === 'dismissnote') { if (S.upd && S.upd.changed && !S.liveErr) S.dot = true; S.liveErr = ''; S.pillOpen = false; }
   else if (a === 'rjump') {
     S.refreshed = null; const c = CM.find(x => x.outdated), o = S.own.find(x => x.outdated), fid = c ? c.fid : o && o.fid;
     if (fid) { S.cur = fid; S.collapsed.delete(fid); scrollTo = 'cm-' + (c ? c.key : o.key); } else scrollTo = 'sec-review';
