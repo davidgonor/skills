@@ -182,33 +182,46 @@ function liveBar() {
     (LV.behind ? ', ' + LV.behind + ' commit' + (LV.behind === 1 ? '' : 's') + ' later' : '') + '. Lines changed since then are marked' + (out ? '; ' + out + ' draft' + (out === 1 ? ' is' : 's are') + ' outdated' : '') + '.</p></div>';
   return h;
 }
-/* The "PR moved" notice is one persistent toast at the bottom right. It never goes away on its own and never reloads the page:
-   more changes update its text in place, and only Dismiss or Refresh remove it. After a refresh a short "Refreshed" toast fades out. */
-function toastHtml() {
-  if (!LV || !LIVE || S.reviewUrl || S.stale) return '';
+/* The "PR moved" notice is an edge tab pinned in the page's right margin, so it never shifts the layout or covers a control. It does not go
+   away on its own and never reloads the page: more changes update it in place, and only Dismiss or Refresh remove it. After a refresh the tab
+   says so. It retracts by itself when nothing needs you, and stays as "N outdated" until you click it to jump to the first outdated draft. */
+function noticeModel() {
+  if (!LV || !LIVE || S.reviewUrl || S.stale) return null;
   const u = S.upd;
-  if (S.liveErr) return '<p class="perr">' + esc(S.liveErr) + '</p>' + btn('dismissnote', '', 'btn sm', 'Dismiss', 'tdis');
-  if (S.upd && S.upd.changed && S.dismissSig !== S.updSig) {
+  if (S.liveErr) return {kind: 'err', short: S.liveErr};
+  if (u && u.changed && S.dismissSig !== S.updSig) {
     const bits = [u.moved ? (u.behind === null ? 'new commits (history was rewritten)' : u.behind + ' new commit' + (u.behind === 1 ? '' : 's')) : '', u.body ? 'description edited' : '', u.comments ? u.comments + ' new comment' + (u.comments === 1 ? '' : 's') : ''].filter(Boolean);
-    return '<p><b>The PR changed on GitHub:</b> ' + esc(bits.join(', ')) + '.</p><p class="ro">Refresh keeps your drafts and comments; one whose line changed is marked outdated, never deleted.</p><div class="acts">' +
-      btn('refresh', '', 'btn sm pri', S.busy === 'refresh' ? 'Refreshing...' : 'Refresh', 'refresh', S.busy ? 'disabled' : '') + btn('dismissnote', '', 'btn sm', 'Dismiss', 'tdis') + '</div>';
+    return {kind: 'changed', short: bits.join(', '), count: (u.behind || 0) + (u.comments || 0) + (u.body ? 1 : 0)};
   }
-  return S.note ? '<p>' + esc(S.note) + '</p>' : '';
+  return S.refreshed ? {kind: 'refreshed', r: S.refreshed} : null;
 }
-let toastShown = '';
+const refreshedText = r => 'Refreshed to ' + r.sha + (r.outdated ? '. ' + r.outdated + ' draft' + (r.outdated === 1 ? ' is' : 's are') + ' outdated' : '');
+function noticeHtml(m) {
+  if (m.kind === 'refreshed') {
+    const r = m.r;
+    return r.outdated ? btn('rjump', '', 'nE-tab warn', '✓ Refreshed &middot; ' + r.outdated + ' outdated', 'rjump')
+      : '<div class="nE-tab ok' + (S.rStage === 'retract' ? ' out' : '') + '"><i class="dot ok"></i> Refreshed to ' + esc(r.sha) + '</div>';
+  }
+  const card = S.pillOpen ? '<div class="nE-card">' + (m.kind === 'err' ? '<p class="perr">' + esc(m.short) + '</p>'
+    : '<p><b>The PR changed on GitHub:</b> ' + esc(m.short) + '.</p><p class="ro">Refresh keeps your drafts and comments; one whose line changed is marked outdated, never deleted.</p>') +
+    '<div class="acts">' + (m.kind === 'changed' ? btn('refresh', '', 'btn sm pri', S.busy === 'refresh' ? 'Refreshing...' : 'Refresh', 'refresh', S.busy ? 'disabled' : '') : '') +
+    btn('dismissnote', '', 'btn sm', 'Dismiss', 'tdis') + btn('pill', '', 'btn sm', 'Close', 'pillc') + '</div></div>' : '';
+  return card + btn('pill', '', 'nE-tab', '<i class="dot"></i> ' + (m.kind === 'err' ? 'Refresh failed' : 'PR changed' + (m.count ? ' &middot; ' + m.count : '')), 'pill', 'aria-expanded="' + !!S.pillOpen + '"');
+}
+let toastShown = '', said = '';
 function paintLive() {
   const el = document.getElementById('livebar'); if (el) el.innerHTML = liveBar();
-  const t = document.getElementById('livetoast'), h = toastHtml();
-  if (!t || h === toastShown) return;
-  toastShown = h; t.innerHTML = h; t.hidden = !h;
-  /* make room for the toast instead of covering the page: a right gutter on wide windows, bottom padding on narrow ones */
-  const root = document.documentElement;
-  if (root && root.classList) { root.classList.toggle('toasting', !!h); if (root.style && root.style.setProperty) root.style.setProperty('--toast-h', (h ? t.offsetHeight : 0) + 'px'); }
-  if (h) document.getElementById('status').textContent = t.textContent.replace(/(Refresh|Refreshing\.\.\.)?Dismiss$/, '').trim();
+  const m = noticeModel(), t = document.getElementById('livetoast'), h = m ? noticeHtml(m) : '';
+  if (t && h !== toastShown) { toastShown = h; t.innerHTML = h; t.hidden = !h; }
+  const say = !m ? '' : m.kind === 'refreshed' ? refreshedText(m.r) : m.kind === 'err' ? m.short : 'PR changed on GitHub: ' + m.short + '. Open the PR changed tab to refresh.';
+  if (say !== said) { said = say; document.getElementById('status').textContent = say; }
+  document.title = (m && m.kind === 'changed' ? '● ' : m && m.kind === 'refreshed' ? '✓ ' : '') + D.title + (D.ref ? ' (' + D.ref + ')' : '') + ' - walkthrough';
 }
-(function () {  // the one temporary toast: confirms a refresh the reviewer just asked for
+(function () {  // after a refresh: say so, then retract unless a draft went outdated
   let at = ''; try { at = sessionStorage.getItem('wt-refreshed') || ''; sessionStorage.removeItem('wt-refreshed'); } catch (e) {}
-  if (at && LV) { S.note = 'Refreshed to ' + LV.head; setTimeout(() => { S.note = ''; paintLive(); }, 4000); }
+  if (!at || !LV) return;
+  S.refreshed = {sha: LV.head, outdated: CM.filter(c => c.outdated).length + S.own.filter(o => o.outdated).length};
+  if (!S.refreshed.outdated) setTimeout(() => { S.rStage = 'retract'; paintLive(); setTimeout(() => { S.refreshed = null; S.rStage = ''; paintLive(); }, 450); }, 6000);
 })();
 /* A refresh reloads the page, so carry the reading position across it: the file or panel at the top of the window and how far into it
    you were, plus what you had open. A bare pixel offset would land on different content once the description or a file toggles. */
@@ -228,7 +241,7 @@ async function doRefresh() {
   if (S.busy) return;
   S.busy = 'refresh'; S.liveErr = ''; render();
   try { await flushState(); await call('refresh', {}); try { sessionStorage.setItem('wt-refreshed', '1'); sessionStorage.setItem('wt-view', JSON.stringify(viewSnap())); } catch (e) {} location.reload(); return; }
-  catch (e) { S.liveErr = e.message; }
+  catch (e) { S.liveErr = e.message; S.pillOpen = true; }
   S.busy = ''; render();
 }
 async function poll() {
@@ -494,7 +507,12 @@ function act(a, id) {
   else if (a === 'ready') { S.ready = !S.ready; }
   else if (a === 'refresh') { doRefresh(); return; }
   else if (a === 'reload') { location.reload(); return; }
-  else if (a === 'dismissnote') { S.dismissSig = S.updSig; S.liveErr = ''; }
+  else if (a === 'pill') { S.pillOpen = !S.pillOpen; }
+  else if (a === 'dismissnote') { S.dismissSig = S.updSig; S.liveErr = ''; S.pillOpen = false; }
+  else if (a === 'rjump') {
+    S.refreshed = null; const c = CM.find(x => x.outdated), o = S.own.find(x => x.outdated), fid = c ? c.fid : o && o.fid;
+    if (fid) { S.cur = fid; S.collapsed.delete(fid); scrollTo = 'cm-' + (c ? c.key : o.key); } else scrollTo = 'sec-review';
+  }
   else if (a === 'expand') {
     const [fid, g, dir] = id.split('|');
     if (!S.ft[fid]) { S.busy = 'file'; loadFile(fid).then(() => { delete S.err['file-' + fid]; expand(fid, +g, dir); }).catch(e => { S.err['file-' + fid] = e.message; }).then(() => { S.busy = ''; render(); }); return; }
