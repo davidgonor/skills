@@ -201,6 +201,9 @@ function paintLive() {
   const t = document.getElementById('livetoast'), h = toastHtml();
   if (!t || h === toastShown) return;
   toastShown = h; t.innerHTML = h; t.hidden = !h;
+  /* make room for the toast instead of covering the page: a right gutter on wide windows, bottom padding on narrow ones */
+  const root = document.documentElement;
+  if (root && root.classList) { root.classList.toggle('toasting', !!h); if (root.style && root.style.setProperty) root.style.setProperty('--toast-h', (h ? t.offsetHeight : 0) + 'px'); }
   if (h) document.getElementById('status').textContent = t.textContent.replace(/(Refresh|Refreshing\.\.\.)?Dismiss$/, '').trim();
 }
 (function () {  // the one temporary toast: confirms a refresh the reviewer just asked for
