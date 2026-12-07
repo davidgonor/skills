@@ -9,6 +9,112 @@ const idxOf = id => FILES.findIndex(f => f.id === id);
 const base = p => p.split('/').pop();
 const dirOf = p => p.includes('/') ? p.split('/').slice(0, -1).join('/') + '/' : '';
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+/* ---------- syntax highlighting: a small offline tokenizer, one line at a time, no dependencies ----------
+   st carries an open block comment or multi-line string from row to row ({end, cls}); langOf picks a spec by file name. */
+const W = s => new Set(s.split(' '));
+const CL = {lc: ['//'], ml: [['/*', '*/', 'c']], q: '"\''};
+const HASH = {lc: ['#'], lcWs: 1, q: '"\''};
+const LANGS = {
+  js: {...CL, q: '"\'`', bt: 1, caps: 1, kw: W('async await break case catch class const continue debugger default delete do else enum export extends finally for from function if implements import in instanceof interface let new of package private protected public readonly return static super switch this throw try type typeof var void while with yield as is keyof namespace declare abstract null undefined true false NaN Infinity')},
+  go: {...CL, q: '"\'`', bt: 1, caps: 1, kw: W('break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var nil true false iota'), ty: W('string int int8 int16 int32 int64 uint uint8 uint16 uint32 uint64 uintptr float32 float64 bool byte rune error any complex64 complex128')},
+  py: {...HASH, ml: [['"""', '"""', 's'], ["'''", "'''", 's']], caps: 1, kw: W('and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield None True False self cls match case')},
+  rb: {...HASH, caps: 1, kw: W('alias and begin break case class def do else elsif end ensure false for if in module next nil not or redo rescue retry return self super then true undef unless until when while yield require require_relative attr_accessor attr_reader attr_writer')},
+  sh: {...HASH, dollar: 1, kw: W('if then else elif fi for while until do done case esac in function return exit export local readonly set unset source echo cd test select break continue shift trap eval exec')},
+  java: {...CL, caps: 1, kw: W('abstract assert break case catch class const continue default do else enum extends final finally for goto if implements import instanceof interface native new package private protected public return static strictfp super switch synchronized this throw throws transient try void volatile while var record sealed permits yield null true false'), ty: W('int long short byte char float double boolean String Object')},
+  kt: {...CL, caps: 1, kw: W('as break class continue do else false for fun if in interface is null object package return super this throw true try typealias typeof val var when while by catch constructor delegate dynamic field file finally get import init param property receiver set setparam where abstract actual annotation companion const crossinline data enum expect external final infix inline inner internal lateinit noinline open operator out override private protected public reified sealed suspend tailrec vararg')},
+  swift: {...CL, caps: 1, kw: W('actor associatedtype async await break case catch class continue default defer deinit do else enum extension fallthrough fileprivate final for func guard if import in indirect infix init inout internal is lazy let mutating nil nonmutating open operator override postfix precedencegroup prefix private protocol public repeat rethrows return self Self static struct subscript super switch throw throws true false try typealias var weak where while')},
+  cs: {...CL, caps: 1, kw: W('abstract as async await base bool break byte case catch char checked class const continue decimal default delegate do double else enum event explicit extern false finally fixed float for foreach goto if implicit in int interface internal is lock long namespace new null object operator out override params private protected public readonly ref return sbyte sealed short sizeof stackalloc static string struct switch this throw true try typeof uint ulong unchecked unsafe ushort using var virtual void volatile while record init required get set')},
+  rs: {...CL, caps: 1, chr: 1, kw: W('as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while macro_rules'), ty: W('i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64 bool char str String Vec Option Result Box')},
+  c: {...CL, caps: 0, kw: W('auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while class namespace template typename public private protected virtual new delete this using try catch throw nullptr true false bool constexpr override final NULL #include #define #ifdef #ifndef #endif #if #else #pragma')},
+  php: {...CL, lc: ['//', '#'], caps: 1, dollar: 1, kw: W('abstract and array as break callable case catch class clone const continue declare default do echo else elseif empty enddeclare endfor endforeach endif endswitch endwhile extends final finally fn for foreach function global if implements include include_once instanceof insteadof interface isset list match namespace new null or print private protected public readonly require require_once return static switch throw trait true false try unset use var while yield')},
+  sql: {lc: ['--'], ml: [['/*', '*/', 'c']], q: '\'"`', ci: 1, kw: W('select from where and or not in is null as join left right inner outer full cross on group by order having limit offset insert into values update set delete create alter drop table index view database schema primary key foreign references unique default constraint check distinct union all exists between like ilike case when then else end with returning begin commit rollback true false asc desc count sum avg min max cascade add column if'), ty: W('int integer bigint smallint serial text varchar char boolean bool date time timestamp timestamptz numeric decimal float double json jsonb uuid')},
+  css: {ml: [['/*', '*/', 'c']], q: '"\'', hex: 1, at: 1, dash: 1, kw: W('important inherit initial unset none auto')},
+  html: {ml: [['<!--', '-->', 'c']], q: '"\'', tag: 1},
+  json: {q: '"', json: 1, kw: W('true false null')},
+  yaml: {...HASH, key: /^(\s*(?:-\s+)*)([\w.\/"'-]+)(\s*:)(?=\s|$)/, kw: W('true false null yes no on off')},
+  toml: {...HASH, key: /^(\s*)([\w."'-]+)(\s*=)/, kw: W('true false')},
+  lua: {lc: ['--'], ml: [['--[[', ']]', 'c']], q: '"\'', kw: W('and break do else elseif end false for function goto if in local nil not or repeat return then true until while')},
+  dockerfile: {...HASH, ci: 0, kw: W('FROM RUN CMD LABEL EXPOSE ENV ADD COPY ENTRYPOINT VOLUME USER WORKDIR ARG ONBUILD STOPSIGNAL HEALTHCHECK SHELL AS')}
+};
+const EXTS = {js: 'js mjs cjs jsx ts tsx mts cts vue svelte', go: 'go', py: 'py pyi', rb: 'rb rake gemspec', sh: 'sh bash zsh ksh', java: 'java scala groovy gradle', kt: 'kt kts', swift: 'swift', cs: 'cs', rs: 'rs',
+  c: 'c h cc cpp cxx hpp hh m mm dart', php: 'php', sql: 'sql', css: 'css scss less', html: 'html htm xml svg xhtml plist', json: 'json jsonc json5 geojson', yaml: 'yml yaml', toml: 'toml ini cfg conf', lua: 'lua'};
+const EXT_LANG = {}; Object.keys(EXTS).forEach(k => EXTS[k].split(' ').forEach(e => { EXT_LANG[e] = k; }));
+const NAME_LANG = {dockerfile: 'dockerfile', 'jenkinsfile': 'java', 'gemfile': 'rb', 'rakefile': 'rb'};
+const langCache = {};
+function langOf(path) {
+  if (path in langCache) return langCache[path];
+  const name = path.split('/').pop().toLowerCase(), dot = name.lastIndexOf('.');
+  const k = NAME_LANG[name] || (dot >= 0 ? EXT_LANG[name.slice(dot + 1)] : null);
+  if (k === 'js' && /\.(vue|svelte)$/.test(name)) return langCache[path] = LANGS.html;
+  return langCache[path] = k ? LANGS[k] : null;
+}
+const NUM = /^(?:0[xX][\da-fA-F_]+|0[bB][01_]+|\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?)[a-zA-Z%]*/;
+function hl(code, L, st) {
+  if (!L || code.length > 2000) return esc(code);
+  let out = '', plain = '', i = 0;
+  const flush = () => { if (plain) { out += esc(plain); plain = ''; } };
+  const put = (cls, s) => { flush(); out += '<span class="t-' + cls + '">' + esc(s) + '</span>'; };
+  if (st.end) {
+    const j = code.indexOf(st.end);
+    if (j < 0) { put(st.cls, code); return out; }
+    put(st.cls, code.slice(0, j + st.end.length)); i = j + st.end.length; st.end = null;
+  }
+  if (L.key) {
+    const m = L.key.exec(code.slice(i));
+    if (m) { plain += m[1]; put('f', m[2]); plain += m[3]; i += m[0].length; }
+  }
+  while (i < code.length) {
+    const ch = code[i];
+    let hit = false;
+    for (const [o, c, cls] of L.ml || []) {
+      if (!code.startsWith(o, i)) continue;
+      const j = code.indexOf(c, i + o.length);
+      if (j < 0) { put(cls, code.slice(i)); st.end = c; st.cls = cls; return out; }
+      put(cls, code.slice(i, j + c.length)); i = j + c.length; hit = true; break;
+    }
+    if (hit) continue;
+    if (L.lc && L.lc.some(p => code.startsWith(p, i) && (!L.lcWs || i === 0 || /\s/.test(code[i - 1])))) { put('c', code.slice(i)); break; }
+    if (L.q && L.q.includes(ch) && !(L.chr && ch === "'" && !/^'(?:\\.[^']*|[^\\'])'/.test(code.slice(i)))) {
+      let j = i + 1;
+      while (j < code.length && code[j] !== ch) j += code[j] === '\\' ? 2 : 1;
+      if (j >= code.length) {  // no closing quote on this line
+        put('s', code.slice(i)); if (L.bt && ch === '`') { st.end = '`'; st.cls = 's'; }
+        break;
+      }
+      const s = code.slice(i, j + 1);
+      i = j + 1;
+      put(L.json && /^\s*:/.test(code.slice(i)) ? 'f' : 's', s);
+      continue;
+    }
+    if (L.tag && ch === '<') {
+      const m = /^<\/?[A-Za-z][\w:.-]*/.exec(code.slice(i));
+      if (m) { put('k', m[0]); i += m[0].length; continue; }
+    }
+    if (L.at && ch === '@') { const m = /^@[\w-]+/.exec(code.slice(i)); if (m) { put('k', m[0]); i += m[0].length; continue; } }
+    if (L.hex && ch === '#') { const m = /^#[\da-fA-F]{3,8}\b/.exec(code.slice(i)); if (m) { put('n', m[0]); i += m[0].length; continue; } }
+    if (L.dollar && ch === '$') { const m = /^\$(?:\w+|\{[^}]*\})/.exec(code.slice(i)); if (m) { put('t', m[0]); i += m[0].length; continue; } }
+    if (/[0-9]/.test(ch) || (ch === '.' && /[0-9]/.test(code[i + 1] || ''))) {
+      const m = NUM.exec(code.slice(i + (ch === '.' ? 1 : 0)));
+      if (m) { const len = m[0].length + (ch === '.' ? 1 : 0); put('n', code.slice(i, i + len)); i += len; continue; }
+    }
+    const idRe = L.dash ? /^-{0,2}[A-Za-z_][\w-]*/ : /^[A-Za-z_$#][\w$]*/;
+    const m = idRe.exec(code.slice(i));
+    if (m && !(ch === '#' && !(L.kw && L.kw.has('#include')))) {
+      const w = m[0], k = L.ci ? w.toLowerCase() : w, after = code.slice(i + w.length);
+      let cls = '';
+      if (L.kw && L.kw.has(k)) cls = 'k';
+      else if (L.ty && L.ty.has(w)) cls = 't';
+      else if (L.tag ? /^\s*=/.test(after) : L.dash ? /^\s*:/.test(after) : /^\s*\(/.test(after)) cls = 'f';
+      else if (L.caps && /^[A-Z][a-z]/.test(w)) cls = 't';
+      if (cls) put(cls, w); else plain += w;
+      i += w.length; continue;
+    }
+    plain += ch; i++;
+  }
+  flush();
+  return out;
+}
 const T = FILES.reduce((a, f) => ({add: a.add + (f.add || 0), del: a.del + (f.del || 0)}), {add: 0, del: 0});
 const SEV = ['important', 'question', 'suggestion', 'nit', 'optional'];
 const SEVN = {important: 'Important', question: 'Question', suggestion: 'Suggestion', nit: 'Nit', optional: 'Optional'};
@@ -387,7 +493,7 @@ function gaps(f) {
 }
 function ctxRow(f, n, off) {
   const code = (S.ft[f.id].lines[n - 1] || '');
-  return '<div class="dr ctx"><span class="ln" aria-hidden="true">' + (n + off) + '</span><span class="ln" aria-hidden="true">' + n + '</span><span class="sg" aria-hidden="true"></span><span class="cd">' + esc(code) + '</span></div>';
+  return '<div class="dr ctx"><span class="ln" aria-hidden="true">' + (n + off) + '</span><span class="ln" aria-hidden="true">' + n + '</span><span class="sg" aria-hidden="true"></span><span class="cd">' + hl(code, langOf(f.path), {}) + '</span></div>';
 }
 function gapView(f, g, G) {
   if (!LIVE || isNewOrGone(f) || S.onlyRound || G.b < G.a) return '';
@@ -408,6 +514,13 @@ const outBox = c => '<div class="cm min ' + c.sev + '" id="cm-' + c.key + '" rol
 const outOwn = o => '<div class="cm own min" id="cm-' + o.key + '" role="group" aria-label="Your outdated comment"><div class="ch"><span class="chip you-chip">You</span><span class="ct">' + esc(ownLabel(o)) + '</span><span class="stc outdated">Outdated</span></div>' +
   '<p class="ro">Your text is kept.</p><div class="md">' + md(o.body || '(empty)') + '</div>' + (S.reviewUrl ? '' : btn('owndel', o.key, 'btn sm', 'Delete', 'odel-' + o.key)) + '</div>';
 
+function hlRow(code, t, L, so, sn) {
+  if (t === '-') return hl(code, L, so);
+  const out = hl(code, L, sn);
+  if (t === ' ') { so.end = sn.end; so.cls = sn.cls; }
+  return out;
+}
+
 function diffView(f) {
   const cms = cmOf(f.id), ths = thOf(f), placed = new Set(), G = gaps(f), H = f.diff || [];
   const own = S.own.filter(o => o.fid === f.id && !o.outdated), lost = lostOf(f.id), lostOwn = S.own.filter(o => o.fid === f.id && o.outdated);
@@ -417,6 +530,7 @@ function diffView(f) {
   H.forEach((h, hi) => {
     if (S.onlyRound && !h.rows.some(r => r[4])) return;
     body += gapView(f, hi, G[hi]) + '<div class="hh">' + esc(h.h) + '</div>';
+    const L = langOf(f.path), so = {}, sn = {};  // open block comment / string on the old and new side
     h.rows.forEach((r, i) => {
       const [t, code, o, n, fresh] = r, here = n === '' || t === '-' ? [] : cms.filter(c => c.line === n);
       const th = (t === '-' ? at('LEFT', o) : at('RIGHT', n)).filter(x => !placed.has(x));
@@ -424,7 +538,7 @@ function diffView(f) {
       const mine = own.filter(x => x.kind === 'line' && x.h === hi && x.hi === i);
       body += '<div class="dr' + (t === '+' ? ' add' : t === '-' ? ' del' : '') + (fresh ? ' rnd' : '') + (here.length ? ' has' : '') + (th.length ? ' hasth' : '') + (picked(hi, i) ? ' mine' : '') +
         (n !== '' && S.flash === 'L-' + f.id + '-' + n ? ' flash' : '') + '" data-r="' + f.id + '|' + hi + '|' + i + '"' + (n !== '' ? ' id="L-' + f.id + '-' + n + '"' : '') + '>' +
-        '<span class="ln" title="Select to comment" aria-hidden="true">' + o + '</span><span class="ln" title="Select to comment" aria-hidden="true">' + n + '</span><span class="sg" aria-hidden="true">' + (t === ' ' ? '' : t) + '</span><span class="cd">' + esc(code) + '</span></div>' +
+        '<span class="ln" title="Select to comment" aria-hidden="true">' + o + '</span><span class="ln" title="Select to comment" aria-hidden="true">' + n + '</span><span class="sg" aria-hidden="true">' + (t === ' ' ? '' : t) + '</span><span class="cd">' + hlRow(code, t, L, so, sn) + '</span></div>' +
         th.map(x => thBox(x)).join('') + here.map(cmBox).join('') + mine.map(ownBox).join('');
     });
   });

@@ -1,9 +1,11 @@
 *{box-sizing:border-box}
 :root{--bg:#e6ecea;--panel:#f6f9f8;--codebg:#fbfdfc;--ink:#14262b;--mute:#566d72;--line:#b7c7c5;--line2:#8aa09e;--accent:#0b6d77;--onaccent:#fff;--focus:#d1432a;--hover:rgba(11,109,119,.1);--add:#176b3f;--addbg:rgba(30,140,80,.14);--addln:rgba(30,140,80,.22);--del:#a1291f;--delbg:rgba(200,50,40,.13);--delln:rgba(200,50,40,.2);--onadd:#fff;--hunk:rgba(11,109,119,.12);--flash:rgba(224,161,0,.35);
 --s-important:#a1291f;--s-question:#8a5a00;--s-suggestion:#0b6d77;--s-nit:#566d72;--s-optional:#566d72;
+--hk:#7b3fc4;--hs:#9a4a12;--hn:#0a5fa8;--hf:#0b6d77;--ht:#8a5a00;--hc:#5d7478;
 --sans:"Familjen Grotesk",system-ui,sans-serif;--mono:"JetBrains Mono",ui-monospace,Menlo,monospace}
 @media (prefers-color-scheme:dark){:root{--bg:#0e1a1e;--panel:#15262b;--codebg:#101f23;--ink:#dcebe9;--mute:#8aa4a6;--line:#2a4247;--line2:#4d6d72;--accent:#5ec8d2;--onaccent:#06262a;--focus:#ffb26b;--hover:rgba(94,200,210,.1);--add:#7fe0a8;--addbg:rgba(60,200,120,.14);--addln:rgba(60,200,120,.22);--del:#ff9a90;--delbg:rgba(255,100,90,.15);--delln:rgba(255,100,90,.22);--onadd:#06262a;--hunk:rgba(94,200,210,.12);--flash:rgba(255,190,80,.3);
---s-important:#ff9a90;--s-question:#ffc971;--s-suggestion:#5ec8d2;--s-nit:#8aa4a6;--s-optional:#8aa4a6}}
+--s-important:#ff9a90;--s-question:#ffc971;--s-suggestion:#5ec8d2;--s-nit:#8aa4a6;--s-optional:#8aa4a6;
+--hk:#c9a0ff;--hs:#f2b27a;--hn:#7cc4ff;--hf:#5ec8d2;--ht:#ffc971;--hc:#8aa4a6}}
 body{margin:0;background:var(--bg) radial-gradient(var(--line) 1px,transparent 1.2px) 0 0/22px 22px;color:var(--ink);font:16px/1.5 var(--sans)}
 button{font:inherit;color:inherit;cursor:pointer}
 h1,h2,h3,h4,p,ul,ol{margin:0}ul,ol{padding:0;list-style:none}
@@ -123,6 +125,7 @@ code,pre,textarea{font-family:var(--mono)}
 .dr.del{background:var(--delbg)}.dr.del .ln{background:var(--delln)}
 .sg{color:var(--mute);user-select:none}.dr.add .sg{color:var(--add)}.dr.del .sg{color:var(--del)}
 .cd{white-space:pre}
+.t-k{color:var(--hk)}.t-s{color:var(--hs)}.t-n{color:var(--hn)}.t-f{color:var(--hf)}.t-t{color:var(--ht)}.t-c{color:var(--hc);font-style:italic}
 .dr.has{box-shadow:inset 4px 0 0 var(--accent)}
 .dr.flash,.cm.flash{animation:fl 1.8s ease-out}
 @keyframes fl{0%,40%{background:var(--flash)}}
