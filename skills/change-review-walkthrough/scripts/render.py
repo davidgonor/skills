@@ -2,7 +2,8 @@
 """Usage: render.py data.json change.diff out.html [--round round.diff]
 Builds one self-contained page from index.html, app.css, app.js, data.json and the full unified diff. Every file in the
 diff must be in data.json and the reverse; every comment and focus line must be a new-side line in
-the diff (GitHub cannot attach an inline comment anywhere else). With --round (the diff of what
+the diff (GitHub cannot attach an inline comment anywhere else), except a file marked "gone" and a
+comment or focus item marked "outdated", which serve.py's refresh keeps for the reader. With --round (the diff of what
 changed since the previous review round), changed lines are flagged so the page can highlight them."""
 import copy, json, pathlib, re, sys
 
@@ -48,7 +49,7 @@ def render(data, diff_text, round_text=None):
     diff = parse_diff(diff_text)
     paths = {f["path"] for f in data["files"]}
     errs = [f"in the diff but not in files[]: {p}" for p in diff if p not in paths]
-    errs += [f"in files[] but not in the diff: {p}" for p in paths if p not in diff]
+    errs += [f"in files[] but not in the diff: {f['path']}" for f in data["files"] if f["path"] not in diff and not f.get("gone")]
     by_id = {f["id"]: f for f in data["files"]}
     for f in data["files"]:
         hunks = diff.get(f["path"], [])
@@ -61,12 +62,12 @@ def render(data, diff_text, round_text=None):
         f["add"] = sum(r[0] == "+" for r in rows)
         f["del"] = sum(r[0] == "-" for r in rows)
         new = {r[3] for r in rows if r[3] != ""}
-        errs += [f"comment line not in the diff: {f['path']}:{c['line']}" for c in f.get("comments", []) if c["line"] not in new]
+        errs += [f"comment line not in the diff: {f['path']}:{c['line']}" for c in f.get("comments", []) if c["line"] not in new and not c.get("outdated")]
     for x in data.get("focus", []):
         f = by_id.get(x["file"])
         if not f:
             errs.append(f"focus names unknown file id {x['file']}")
-        elif x["line"] not in {r[3] for h in f["diff"] for r in h["rows"]}:
+        elif x["line"] not in {r[3] for h in f["diff"] for r in h["rows"]} and not x.get("outdated"):
             errs.append(f"focus line not in the diff: {f['path']}:{x['line']}")
     if errs:
         sys.exit("render.py: " + "\n  ".join(errs))

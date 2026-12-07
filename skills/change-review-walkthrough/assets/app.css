@@ -250,3 +250,7 @@ a.stc{text-decoration:none}a.stc:hover{background:var(--hover)}
 .desc{margin-top:14px;max-height:60vh;overflow:auto}
 .rndf{margin:0 0 10px}
 .rdy{margin-left:12px}
+/* the PR moving under an open review */
+.live{border-color:#e0a100;display:grid;gap:6px;justify-items:start}
+.live p{margin:0}
+.stc.outdated{border:1px dashed #e0a100;color:var(--s-question)}
