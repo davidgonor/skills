@@ -210,10 +210,24 @@ function paintLive() {
   let at = ''; try { at = sessionStorage.getItem('wt-refreshed') || ''; sessionStorage.removeItem('wt-refreshed'); } catch (e) {}
   if (at && LV) { S.note = 'Refreshed to ' + LV.head; setTimeout(() => { S.note = ''; paintLive(); }, 4000); }
 })();
+/* A refresh reloads the page, so carry the reading position across it: the file or panel at the top of the window and how far into it
+   you were, plus what you had open. A bare pixel offset would land on different content once the description or a file toggles. */
+function viewSnap() {
+  const el = [...document.querySelectorAll('section.file, #sec-focus, #sec-review, #sec-map')].find(e => e.getBoundingClientRect().bottom > 40);
+  return {at: el ? {id: el.id, off: Math.round(-el.getBoundingClientRect().top)} : null, cur: S.cur, collapsed: [...S.collapsed], desc: S.desc, onlyRound: S.onlyRound, thOpen: S.thOpen, cmc: S.cmc};
+}
+let restoreAt = null;
+(function restoreView() {
+  let v = null; try { v = JSON.parse(sessionStorage.getItem('wt-view') || 'null'); sessionStorage.removeItem('wt-view'); } catch (e) {}
+  if (!v) return;
+  if (byId[v.cur]) S.cur = v.cur;
+  S.collapsed = new Set(v.collapsed.filter(id => byId[id])); S.desc = !!v.desc && !!D.pr_body; S.onlyRound = !!v.onlyRound && !!ROUND;
+  S.thOpen = v.thOpen || {}; S.cmc = v.cmc || {}; restoreAt = v.at;
+})();
 async function doRefresh() {
   if (S.busy) return;
   S.busy = 'refresh'; S.liveErr = ''; render();
-  try { await flushState(); await call('refresh', {}); try { sessionStorage.setItem('wt-refreshed', '1'); } catch (e) {} location.reload(); return; }
+  try { await flushState(); await call('refresh', {}); try { sessionStorage.setItem('wt-refreshed', '1'); sessionStorage.setItem('wt-view', JSON.stringify(viewSnap())); } catch (e) {} location.reload(); return; }
   catch (e) { S.liveErr = e.message; }
   S.busy = ''; render();
 }
@@ -599,4 +613,8 @@ window.addEventListener('resize', drawEdges);
 if (document.fonts && document.fonts.ready) document.fonts.ready.then(drawEdges);
 document.title = D.title + (D.ref ? ' (' + D.ref + ')' : '') + ' - walkthrough';
 render();
+if (restoreAt) {  // back to the same place in the same file, once layout and fonts have settled
+  const back = () => { const el = document.getElementById(restoreAt.id); if (el) window.scrollTo(0, el.getBoundingClientRect().top + scrollY + restoreAt.off); };
+  back(); if (document.fonts && document.fonts.ready) document.fonts.ready.then(back);
+}
 if (LV && LIVE) { setInterval(poll, 45000); document.addEventListener('visibilitychange', poll); setTimeout(poll, 2000); }
