@@ -30,7 +30,7 @@ const EVENTS = LOCAL ? [['QUESTIONS', 'Questions'], ['FIX', 'Fix these'], ['APPR
 
 const S = {cur: START.id, viewed: new Set(), collapsed: new Set(FILES.filter(f => f.generated).map(f => f.id)), edits: {}, dec: {}, event: LOCAL ? 'FIX' : 'COMMENT', ready: false,
   own: [], nid: 0, posted: {}, err: {}, busy: '', copied: '', flash: '', status: '', review: (D.review && D.review.body) || '', reviewUrl: '', reviewErr: '', reviewWarn: '',
-  pv: {}, thOpen: {}, cmc: {}, res: {}, desc: false, onlyRound: false, exp: {}, ft: {}, focusKey: '', gen: LV ? LV.gen : 0, upd: null, updSig: '', stale: false, liveErr: ''};
+  pv: {}, thOpen: {}, cmc: {}, res: {}, desc: false, onlyRound: false, exp: {}, ft: {}, focusKey: '', gen: LV ? LV.gen : 0, upd: null, updSig: '', dismissSig: '', note: '', stale: false, liveErr: ''};
 /* Restore saved edits, decisions and your own comments: from serve.py when served, else from this browser. */
 const STORE = 'walkthrough:' + (D.url || D.title) + ':' + ((D.review && D.review.head) || '') + ':' + (ROUND ? ROUND.label : '');
 const SAVED = D.saved || (() => { try { return JSON.parse(localStorage.getItem(STORE) || 'null'); } catch (e) { return null; } })();
@@ -176,23 +176,41 @@ function sidebar() {
 function liveBar() {
   if (!LV || !LIVE || S.reviewUrl) return '';
   if (S.stale) return '<div class="panel live" role="alert"><p><b>This page is out of date.</b> The walkthrough was refreshed elsewhere, so nothing here is saved until you reload.</p>' + btn('reload', '', 'btn sm pri', 'Reload', 'reload') + '</div>';
-  const u = S.upd, out = CM.filter(c => c.outdated).length + S.own.filter(o => o.outdated).length;
+  const out = CM.filter(c => c.outdated).length + S.own.filter(o => o.outdated).length;
   let h = '';
-  if (u && u.changed) {
-    const bits = [u.moved ? (u.behind === null ? 'new commits (history was rewritten)' : u.behind + ' new commit' + (u.behind === 1 ? '' : 's')) : '', u.body ? 'description edited' : '', u.comments ? u.comments + ' new comment' + (u.comments === 1 ? '' : 's') : ''].filter(Boolean);
-    h += '<div class="panel live" role="status"><p><b>The PR changed on GitHub:</b> ' + esc(bits.join(', ')) + '.</p><p class="ro">Refresh pulls in the new diff, description and threads. Your drafts, edits, decisions and comments are kept; one whose line changed is marked outdated, never deleted.</p>' +
-      btn('refresh', '', 'btn sm pri', S.busy === 'refresh' ? 'Refreshing...' : 'Refresh', 'refresh', S.busy ? 'disabled' : '') + '</div>';
-  }
-  if (S.liveErr) h += '<p class="perr" role="alert">' + esc(S.liveErr) + '</p>';
   if (LV.head !== LV.written) h += '<div class="panel live" role="note"><p>The summary, file notes and findings were written at <code>' + esc(LV.written) + '</code>. The PR is now at <code>' + esc(LV.head) + '</code>' +
     (LV.behind ? ', ' + LV.behind + ' commit' + (LV.behind === 1 ? '' : 's') + ' later' : '') + '. Lines changed since then are marked' + (out ? '; ' + out + ' draft' + (out === 1 ? ' is' : 's are') + ' outdated' : '') + '.</p></div>';
   return h;
 }
-function paintLive() { const el = document.getElementById('livebar'); if (el) el.innerHTML = liveBar(); }
+/* The "PR moved" notice is one persistent toast at the bottom right. It never goes away on its own and never reloads the page:
+   more changes update its text in place, and only Dismiss or Refresh remove it. After a refresh a short "Refreshed" toast fades out. */
+function toastHtml() {
+  if (!LV || !LIVE || S.reviewUrl || S.stale) return '';
+  const u = S.upd;
+  if (S.liveErr) return '<p class="perr">' + esc(S.liveErr) + '</p>' + btn('dismissnote', '', 'btn sm', 'Dismiss', 'tdis');
+  if (S.upd && S.upd.changed && S.dismissSig !== S.updSig) {
+    const bits = [u.moved ? (u.behind === null ? 'new commits (history was rewritten)' : u.behind + ' new commit' + (u.behind === 1 ? '' : 's')) : '', u.body ? 'description edited' : '', u.comments ? u.comments + ' new comment' + (u.comments === 1 ? '' : 's') : ''].filter(Boolean);
+    return '<p><b>The PR changed on GitHub:</b> ' + esc(bits.join(', ')) + '.</p><p class="ro">Refresh keeps your drafts and comments; one whose line changed is marked outdated, never deleted.</p><div class="acts">' +
+      btn('refresh', '', 'btn sm pri', S.busy === 'refresh' ? 'Refreshing...' : 'Refresh', 'refresh', S.busy ? 'disabled' : '') + btn('dismissnote', '', 'btn sm', 'Dismiss', 'tdis') + '</div>';
+  }
+  return S.note ? '<p>' + esc(S.note) + '</p>' : '';
+}
+let toastShown = '';
+function paintLive() {
+  const el = document.getElementById('livebar'); if (el) el.innerHTML = liveBar();
+  const t = document.getElementById('livetoast'), h = toastHtml();
+  if (!t || h === toastShown) return;
+  toastShown = h; t.innerHTML = h; t.hidden = !h;
+  if (h) document.getElementById('status').textContent = t.textContent.replace(/(Refresh|Refreshing\.\.\.)?Dismiss$/, '').trim();
+}
+(function () {  // the one temporary toast: confirms a refresh the reviewer just asked for
+  let at = ''; try { at = sessionStorage.getItem('wt-refreshed') || ''; sessionStorage.removeItem('wt-refreshed'); } catch (e) {}
+  if (at && LV) { S.note = 'Refreshed to ' + LV.head; setTimeout(() => { S.note = ''; paintLive(); }, 4000); }
+})();
 async function doRefresh() {
   if (S.busy) return;
   S.busy = 'refresh'; S.liveErr = ''; render();
-  try { await flushState(); await call('refresh', {}); location.reload(); return; }
+  try { await flushState(); await call('refresh', {}); try { sessionStorage.setItem('wt-refreshed', '1'); } catch (e) {} location.reload(); return; }
   catch (e) { S.liveErr = e.message; }
   S.busy = ''; render();
 }
@@ -459,6 +477,7 @@ function act(a, id) {
   else if (a === 'ready') { S.ready = !S.ready; }
   else if (a === 'refresh') { doRefresh(); return; }
   else if (a === 'reload') { location.reload(); return; }
+  else if (a === 'dismissnote') { S.dismissSig = S.updSig; S.liveErr = ''; }
   else if (a === 'expand') {
     const [fid, g, dir] = id.split('|');
     if (!S.ft[fid]) { S.busy = 'file'; loadFile(fid).then(() => { delete S.err['file-' + fid]; expand(fid, +g, dir); }).catch(e => { S.err['file-' + fid] = e.message; }).then(() => { S.busy = ''; render(); }); return; }
@@ -563,6 +582,7 @@ function render() {
   document.getElementById('status').textContent = S.status; S.status = '';
   persist();
   drawEdges();
+  paintLive();
 }
 document.addEventListener('input', e => {
   const k = e.target.dataset && e.target.dataset.edit; if (!k) return;

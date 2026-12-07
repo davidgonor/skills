@@ -254,3 +254,5 @@ a.stc{text-decoration:none}a.stc:hover{background:var(--hover)}
 .live{border-color:#e0a100;display:grid;gap:6px;justify-items:start}
 .live p{margin:0}
 .stc.outdated{border:1px dashed #e0a100;color:var(--s-question)}
+.toast{position:fixed;right:18px;bottom:18px;z-index:50;max-width:min(380px,calc(100vw - 36px));display:grid;gap:8px;background:var(--panel);border:1px solid #e0a100;box-shadow:0 6px 24px rgba(0,0,0,.28);padding:12px 14px}
+.toast[hidden]{display:none}.toast p{margin:0}.toast .acts{display:flex;gap:8px}
