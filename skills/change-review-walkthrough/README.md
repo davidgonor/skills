@@ -6,11 +6,11 @@ Review a pull request or uncommitted changes in one browser page. The walkthroug
 
 The screenshots show a fictional PR that adds retries for transient export failures. This view shows the diff alongside an existing thread and an editable draft review comment.
 
-![Review walkthrough showing a code diff, an existing thread, and an editable draft finding](../../docs/demo/inline-finding-and-thread.png)
+![Review walkthrough showing a code diff, an existing thread, and an editable draft finding](../../docs/demo/change-review-walkthrough/inline-finding-and-thread.png)
 
-![Review plan with focus areas and the suggested file order](../../docs/demo/review-plan.png)
+![Review plan with focus areas and the suggested file order](../../docs/demo/change-review-walkthrough/review-plan.png)
 
-![Pending review with comment decisions, the selected verdict, and the dependency map](../../docs/demo/pending-review-and-dependency-map.png)
+![Pending review with comment decisions, the selected verdict, and the dependency map](../../docs/demo/change-review-walkthrough/pending-review-and-dependency-map.png)
 
 ## Requirements and review actions
 
