@@ -136,7 +136,7 @@ const EVENTS = LOCAL ? [['QUESTIONS', 'Questions'], ['FIX', 'Fix these'], ['APPR
 
 const S = {cur: START.id, viewed: new Set(), collapsed: new Set(FILES.filter(f => f.generated).map(f => f.id)), edits: {}, dec: {}, event: LOCAL ? 'FIX' : 'COMMENT', ready: false,
   own: [], nid: 0, posted: {}, err: {}, busy: '', copied: '', flash: '', status: '', review: (D.review && D.review.body) || '', reviewUrl: '', reviewErr: '', reviewWarn: '',
-  pv: {}, thOpen: {}, cmc: {}, res: {}, desc: false, onlyRound: false, exp: {}, ft: {}, focusKey: '', gen: LV ? LV.gen : 0, upd: null, updSig: '', dot: false, pulse: 0, note: '', stale: false, liveErr: ''};
+  pv: {}, thOpen: {}, cmc: {}, res: {}, desc: !!D.pr_body, onlyRound: false, exp: {}, ft: {}, focusKey: '', gen: LV ? LV.gen : 0, upd: null, updSig: '', dot: false, pulse: 0, note: '', stale: false, liveErr: ''};
 /* Restore saved edits, decisions and your own comments: from serve.py when served, else from this browser. */
 const STORE = 'walkthrough:' + (D.url || D.title) + ':' + ((D.review && D.review.head) || '') + ':' + (ROUND ? ROUND.label : '');
 const SAVED = D.saved || (() => { try { return JSON.parse(localStorage.getItem(STORE) || 'null'); } catch (e) { return null; } })();
@@ -212,7 +212,10 @@ function inline(s) {
 }
 function md(src) {
   const L = String(src || '').replace(/\r/g, '').split('\n'); let out = '', i = 0;
-  const isBlock = l => /^\s*```/.test(l) || /^#{1,6}\s/.test(l) || /^>/.test(l) || /^\s*([-*+]|\d+\.)\s+/.test(l);
+  const HR = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/, SEP = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+  const cells = l => l.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+  const isTable = k => k + 1 < L.length && L[k].includes('|') && L[k + 1].includes('-') && SEP.test(L[k + 1]);
+  const isBlock = (l, k) => /^\s*```/.test(l) || /^#{1,6}\s/.test(l) || /^>/.test(l) || HR.test(l) || /^\s*([-*+]|\d+\.)\s+/.test(l) || isTable(k);
   while (i < L.length) {
     const l = L[i];
     let m = l.match(/^\s*```\s*(\S*)/);
@@ -223,17 +226,25 @@ function md(src) {
       out += '<div class="mdcode">' + (m[1] === 'suggestion' ? '<div class="mdsl">Suggested change</div>' : '') + '<pre><code>' + esc(code.join('\n')) + '</code></pre></div>';
       continue;
     }
-    if ((m = l.match(/^(#{1,6})\s+(.*)/))) { out += '<p class="mdh">' + inline(m[2]) + '</p>'; i++; continue; }
+    if ((m = l.match(/^(#{1,6})\s+(.*)/))) { out += '<p class="mdh h' + m[1].length + '">' + inline(m[2]) + '</p>'; i++; continue; }
+    if (HR.test(l)) { out += '<hr>'; i++; continue; }
+    if (isTable(i)) {
+      const head = cells(L[i]); i += 2; const rows = [];
+      while (i < L.length && L[i].trim() && L[i].includes('|')) rows.push(cells(L[i++]));
+      out += '<div class="mdtbl"><table><thead><tr>' + head.map(c => '<th>' + inline(c) + '</th>').join('') + '</tr></thead><tbody>' +
+        rows.map(r => '<tr>' + head.map((_, j) => '<td>' + inline(r[j] || '') + '</td>').join('') + '</tr>').join('') + '</tbody></table></div>';
+      continue;
+    }
     if (/^>/.test(l)) { const q = []; while (i < L.length && /^>/.test(L[i])) q.push(L[i++].replace(/^>\s?/, '')); out += '<blockquote>' + md(q.join('\n')) + '</blockquote>'; continue; }
     if ((m = l.match(/^\s*([-*+]|\d+\.)\s+/))) {
       const ord = /\d/.test(m[1]), items = [];
       while (i < L.length && /^\s*([-*+]|\d+\.)\s+/.test(L[i])) items.push(L[i++].replace(/^\s*([-*+]|\d+\.)\s+/, ''));
-      out += (ord ? '<ol>' : '<ul>') + items.map(x => '<li>' + inline(x) + '</li>').join('') + (ord ? '</ol>' : '</ul>');
+      out += (ord ? '<ol>' : '<ul>') + items.map(x => { const t = x.match(/^\[([ xX])\]\s+(.*)/); return t ? '<li class="task"><span class="box" aria-hidden="true">' + (t[1] === ' ' ? '&#9744;' : '&#9745;') + '</span> ' + inline(t[2]) + '</li>' : '<li>' + inline(x) + '</li>'; }).join('') + (ord ? '</ol>' : '</ul>');
       continue;
     }
     if (!l.trim()) { i++; continue; }
     const p = [];
-    while (i < L.length && L[i].trim() && !isBlock(L[i])) p.push(L[i++]);
+    while (i < L.length && L[i].trim() && !isBlock(L[i], i)) p.push(L[i++]);
     out += '<p>' + p.map(inline).join('<br>') + '</p>';
   }
   return out;
