@@ -72,7 +72,7 @@ const live = d => (d.post = {token: 't', repo: 'o/r', number: '1', dry: true}, d
 const keys = base.files.flatMap(f => (f.comments || []).map((c, i) => f.id + '.' + i));
 
 run('static', (() => { const d = clone(); delete d.post; delete d.saved; delete d.threads; return d; })());
-const pr = run('served PR', (() => { const d = live(clone()); d.pr_body = '## Why\n\nLong *description* with `code`\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n- [x] done'; return d; })());
+const pr = run('served PR', (() => { const d = live(clone()); d.pr_body = '## Why\n\nLong *description* with `code`\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n- [x] done\n- top\n  - nested a\n  - nested b\n- after'; return d; })());
 if (pr) check('PR: description shown rendered by default', pr.first.includes('class="panel desc') && pr.first.includes('<i>description</i>') && pr.first.includes('<code>code</code>') && pr.first.includes('<th>a</th>') && pr.first.includes('class="mdh h2"') && pr.first.includes('class="task"'));
 
 const saved = live(clone()), quiet = base.files.find(f => !(f.comments || []).length) || base.files[0];

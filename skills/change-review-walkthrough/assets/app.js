@@ -210,6 +210,17 @@ function inline(s) {
     .replace(/(^|[^*\w])\*([^*\s][^*]*)\*(?!\w)/g, '$1<i>$2</i>').replace(/(^|[^_\w])_([^_\s][^_]*)_(?!\w)/g, '$1<i>$2</i>')
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
 }
+/* nested lists: a deeper indent than the first item belongs to the item above it */
+function mdList(ls) {
+  const LI = /^(\s*)([-*+]|\d+\.)\s+(.*)/, base = ls[0].match(LI)[1].length, ord = /\d/.test(ls[0].match(LI)[2]); let h = '', k = 0;
+  while (k < ls.length) {
+    const x = ls[k++].match(LI)[3], sub = [];
+    while (k < ls.length && ls[k].match(LI)[1].length > base) sub.push(ls[k++]);
+    const t = x.match(/^\[([ xX])\]\s+(.*)/);
+    h += (t ? '<li class="task"><span class="box" aria-hidden="true">' + (t[1] === ' ' ? '&#9744;' : '&#9745;') + '</span> ' + inline(t[2]) : '<li>' + inline(x)) + (sub.length ? mdList(sub) : '') + '</li>';
+  }
+  return (ord ? '<ol>' : '<ul>') + h + (ord ? '</ol>' : '</ul>');
+}
 function md(src) {
   const L = String(src || '').replace(/\r/g, '').split('\n'); let out = '', i = 0;
   const HR = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/, SEP = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
@@ -237,9 +248,8 @@ function md(src) {
     }
     if (/^>/.test(l)) { const q = []; while (i < L.length && /^>/.test(L[i])) q.push(L[i++].replace(/^>\s?/, '')); out += '<blockquote>' + md(q.join('\n')) + '</blockquote>'; continue; }
     if ((m = l.match(/^\s*([-*+]|\d+\.)\s+/))) {
-      const ord = /\d/.test(m[1]), items = [];
-      while (i < L.length && /^\s*([-*+]|\d+\.)\s+/.test(L[i])) items.push(L[i++].replace(/^\s*([-*+]|\d+\.)\s+/, ''));
-      out += (ord ? '<ol>' : '<ul>') + items.map(x => { const t = x.match(/^\[([ xX])\]\s+(.*)/); return t ? '<li class="task"><span class="box" aria-hidden="true">' + (t[1] === ' ' ? '&#9744;' : '&#9745;') + '</span> ' + inline(t[2]) + '</li>' : '<li>' + inline(x) + '</li>'; }).join('') + (ord ? '</ol>' : '</ul>');
+      const run = []; while (i < L.length && /^\s*([-*+]|\d+\.)\s+/.test(L[i])) run.push(L[i++].replace(/\t/g, '    '));
+      out += mdList(run);
       continue;
     }
     if (!l.trim()) { i++; continue; }
