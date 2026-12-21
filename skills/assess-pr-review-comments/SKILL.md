@@ -10,7 +10,7 @@ description: Assess PR review feedback on a specific comment or a PR's unresolve
 
    | Verdict | Evidence | Action |
    | --- | --- | --- |
-   | Valid | A defect or material gap in the PR's behavior, requirements, security, or maintainability | Make the smallest in-scope local fix and add a test when it would catch a meaningful regression. Draft a reply if the fix differs from the suggestion or addresses only part of it. |
+   | Valid | A defect or material gap in the PR's behavior, requirements, security, or maintainability | Make the smallest in-scope local fix and add a test when it would catch a meaningful regression. Reply by author and fix: a fix that differs from the suggestion or covers only part of it gets a reply draft. A full fix gets a one-line reply draft for a human reviewer and none for an agent reviewer (bot or AI). |
    | False positive | The concern depends on a mistaken reading of the code or behavior | Explain the evidence in a short reply draft. |
    | Out of scope | The observation may be correct, but it does not need to be addressed for this PR | Explain the scope decision in a short reply draft. |
 

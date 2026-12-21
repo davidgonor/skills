@@ -1,6 +1,6 @@
 # Assess PR Review Comments
 
-Use this skill to evaluate a pasted review comment or the unresolved threads on a pull request. It checks each thread against the current code, the PR’s stated scope, and relevant tests. It fixes valid issues and drafts evidence-based replies for false positives, out-of-scope requests, and fixes that differ from the reviewer’s suggestion.
+Use this skill to evaluate a pasted review comment or the unresolved threads on a pull request. It checks each thread against the current code, the PR’s stated scope, and relevant tests. It fixes valid issues and drafts evidence-based replies for false positives, out-of-scope requests, and fixes that differ from the reviewer’s suggestion. Fully fixed comments get a short reply draft when a human wrote them and none when an agent did.
 
 [Read the skill instructions](SKILL.md)
 
