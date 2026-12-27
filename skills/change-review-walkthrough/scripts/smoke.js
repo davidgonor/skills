@@ -37,18 +37,20 @@ function run(mode, data, extra) {
     S.own.forEach(o => { o.body = 'see \`x\` and **this**'; step('pv', o.key + ':1'); step('pv', o.key + ':0'); step('ownunapprove', o.key); step('ownapprove', o.key); step('jumpown', o.key); });
     let prevHtml = ''; if (S.own[0]) { step('pv', S.own[0].key + ':1'); prevHtml = page(); step('pv', S.own[0].key + ':0'); }
     const withOwn = page(), pay = payload();
+    const nav = draftList().filter(d => !d.skip).map(d => d.key), arrows = nav.every(k => page().includes('data-fk="nextcm-' + k + '"')), walked = nav.map(() => { step('nextcm', ''); return S.navKey; });
+    CM.forEach(c => step('gocm', c.key)); step('prevcm', '');
     S.own.slice().forEach(o => { o.body = ''; step('owndel', o.key); });
     ['sec-focus', 'sec-review', 'sec-map'].forEach(s => step('sec', s));
     EVENTS.forEach(e => { step('event', e[0]); step('ready', ''); step('ready', ''); });
     step('desc', ''); step('desc', ''); step('onlyround', ''); step('onlyround', ''); step('copyall', '');
     FILES.forEach(f => { step('viewed', f.id); step('viewed', f.id); });
     FILES.forEach(f => { if (S.viewed.has(f.id)) step('viewed', f.id); });
-    ({first: initial, all: out, withOwn, prevHtml, pay, ownAtLoad, n: {files: FILES.length, cm: CM.length, focus: FOCUS.length, threads: THREADS.length, live: LIVE, local: LOCAL, ownCount, ownRendered, ownLeft: S.own.length, expandable: FILES.some(f => (f.diff || []).length && !isNewOrGone(f))}});`;
+    ({first: initial, all: out, nav, walked, arrows, withOwn, prevHtml, pay, ownAtLoad, n: {files: FILES.length, cm: CM.length, focus: FOCUS.length, threads: THREADS.length, live: LIVE, local: LOCAL, ownCount, ownRendered, ownLeft: S.own.length, expandable: FILES.some(f => (f.diff || []).length && !isNewOrGone(f))}});`;
   let r;
   try { r = vm.runInNewContext(app + '\n' + probe, ctx, {filename: 'app.js'}); }
   catch (e) { check(mode + ' runs', false, e.message); return; }
   const last = r.all[r.all.length - 1] || r.first;
-  for (const [i, h] of [r.first, ...r.all].entries()) {
+  for (const [i, h] of [r.first, ...r.all.filter(x => !x.startsWith('reply-'))].entries()) {
     const text = h.replace(/<textarea[\s\S]*?<\/textarea>/g, '').replace(/<[^>]+>/g, ' ');
     const bad = text.match(/\b(undefined|NaN|Infinity)\b|\[object Object\]/);
     if (bad) { check(mode + ' output clean', false, 'step ' + i + ' shows "' + bad[0] + '"'); break; }
@@ -61,10 +63,12 @@ function run(mode, data, extra) {
   check(mode + ' renders every comment of yours', r.n.ownRendered === r.n.ownCount, r.n.ownRendered + ' of ' + r.n.ownCount);
   check(mode + ' deletes empty comments of yours', r.n.ownLeft === 0, r.n.ownLeft + ' left');
   check(mode + ' renders markdown preview', (r.prevHtml.includes('<code>x</code>') && r.prevHtml.includes('<b>this</b>')) || r.n.ownCount === 0);
-  const lines = r.pay.comments.filter(c => c.source === 'you');
-  check(mode + ' payload carries your comments', lines.length + r.pay.files.length + r.pay.replies.length === r.n.ownCount, JSON.stringify({lines: lines.length, files: r.pay.files.length, replies: r.pay.replies.length}));
+  const lines = r.pay.comments.filter(c => c.source === 'you'), replies = r.pay.replies.filter(c => c.source !== 'claude');
+  check(mode + ' every draft has arrows', r.arrows);
+  check(mode + ' Next visits every draft once', new Set(r.walked).size === r.nav.length, new Set(r.walked).size + ' of ' + r.nav.length);
+  check(mode + ' payload carries your comments', lines.length + r.pay.files.length + replies.length === r.n.ownCount, JSON.stringify({lines: lines.length, files: r.pay.files.length, replies: replies.length}));
   check(mode + ' ranges carry a start line', lines.every(c => c.start_line == null || c.start_line !== c.line || c.start_side !== c.side));
-  return {first: r.first, last, withOwn: r.withOwn, n: r.n, pay: r.pay, ownAtLoad: r.ownAtLoad};
+  return {replyOk: r.all.includes('reply-ok'), first: r.first, last, withOwn: r.withOwn, n: r.n, pay: r.pay, ownAtLoad: r.ownAtLoad};
 }
 
 const clone = () => JSON.parse(JSON.stringify(base));
@@ -112,7 +116,13 @@ thr.threads = [
   {id: '101', path: f0.path, side: 'RIGHT', line: (f0.comments && f0.comments[0] ? f0.comments[0].line : 1), original_line: 1, url: 'https://example.test/t1', comments: [{author: 'a', at: '2026-01-01', body: 'x '.repeat(500), url: 'u'}]},
   {id: '102', path: f0.path, side: 'RIGHT', line: null, original_line: 9999, url: 'https://example.test/t2', comments: [{author: 'b', at: '2026-01-02', body: 'old', url: 'u'}]},
 ];
-const t = run('served with threads', thr);
+if (f0.comments && f0.comments[0]) Object.assign(f0.comments[0], {reply_to: '101', outdated: false});
+const t = run('served with threads', thr, `S.dec['${f0.id}.0'] = 'approved'; out.push(JSON.stringify(payload()).includes('"source":"claude","thread":"101"') ? 'reply-ok' : 'reply-missing'); delete S.dec['${f0.id}.0'];`);
+if (t && f0.comments && f0.comments[0]) {
+  const box = t.first.split(' id="th-101"')[1] || '';
+  check('threads: agreeing draft sits in its thread', box.split(' id="th-')[0].includes('id="cm-' + f0.id + '.0"'));
+  check('threads: agreeing draft is posted as a reply', !t.pay.comments.some(c => c.key === f0.id + '.0') && t.replyOk);
+}
 if (t) {
   check('threads: inline and loose both shown', (t.last.match(/class="th"/g) || []).length === 2);
   check('threads: long thread is folded', t.first.includes('Show the whole thread'));

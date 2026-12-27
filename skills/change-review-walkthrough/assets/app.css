@@ -40,6 +40,7 @@ code,pre,textarea{font-family:var(--mono)}
 .nvh{font-size:.8rem;text-transform:uppercase;letter-spacing:.05em;color:var(--mute);margin-bottom:6px}
 .side .panel,.file,.panel{scroll-margin-top:12px}
 .side ol{display:grid;gap:4px}
+.cmnav{display:inline-flex;gap:4px;align-items:center;font-size:.82rem;color:var(--mute)}
 .sf{width:100%;display:grid;grid-template-columns:22px minmax(0,1fr);gap:2px 8px;text-align:left;background:transparent;border:1px solid transparent;border-radius:2px;padding:5px 6px}
 .sf:hover{background:var(--hover)}
 .sf.sel{border-color:var(--accent);background:var(--hover)}

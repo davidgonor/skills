@@ -3,7 +3,8 @@
 Builds one self-contained page from index.html, app.css, app.js, data.json and the full unified diff. Every file in the
 diff must be in data.json and the reverse; every comment and focus line must be a new-side line in
 the diff (GitHub cannot attach an inline comment anywhere else), except a file marked "gone" and a
-comment or focus item marked "outdated", which serve.py's refresh keeps for the reader. With --round (the diff of what
+comment or focus item marked "outdated", which serve.py's refresh keeps for the reader. A comment with
+"reply_to" must name a thread on its file, when the threads are known. With --round (the diff of what
 changed since the previous review round), changed lines are flagged so the page can highlight them."""
 import copy, json, pathlib, re, sys
 
@@ -63,6 +64,10 @@ def render(data, diff_text, round_text=None):
         f["del"] = sum(r[0] == "-" for r in rows)
         new = {r[3] for r in rows if r[3] != ""}
         errs += [f"comment line not in the diff: {f['path']}:{c['line']}" for c in f.get("comments", []) if c["line"] not in new and not c.get("outdated")]
+        if "threads" in data:
+            ids = {str(t.get("id")) for t in data["threads"] if t.get("path") == f["path"]}
+            errs += [f"reply_to is not a thread on {f['path']}: {c['reply_to']}" for c in f.get("comments", [])
+                     if c.get("reply_to") is not None and str(c["reply_to"]) not in ids and not c.get("outdated")]
     for x in data.get("focus", []):
         f = by_id.get(x["file"])
         if not f:

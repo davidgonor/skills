@@ -1,6 +1,6 @@
 # Change Review Walkthrough
 
-Review a pull request or uncommitted changes in one browser page. The walkthrough suggests a reading order and shows the diff, the changes worth focusing on, draft findings, and existing review threads. You can edit draft comments or add your own. Diffs are syntax-highlighted by file type, offline. [Skill instructions](SKILL.md)
+Review a pull request or uncommitted changes in one browser page. The walkthrough suggests a reading order and shows the diff, the changes worth focusing on, draft findings, and existing review threads. You can edit draft comments or add your own, and jump between drafts with the arrows on each comment (or `p` and `n`). A finding someone else already raised is drafted as a short agreeing reply on their thread. Diffs are syntax-highlighted by file type, offline. [Skill instructions](SKILL.md)
 
 ## Demo
 

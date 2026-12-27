@@ -127,6 +127,9 @@ const cmOf = id => CM.filter(c => c.fid === id && !c.outdated);
 const lostOf = id => CM.filter(c => c.fid === id && c.outdated);
 const START = FILES[0];
 const THREADS = D.threads || [];
+/* A draft with reply_to agrees with someone's existing thread: it sits in that thread and is posted as a reply on it. */
+const threadOf = c => c.reply_to == null ? null : THREADS.find(t => String(t.id) === String(c.reply_to));
+const replyChip = c => c.reply_to == null ? '' : '<span class="chip th-chip">Reply</span>';
 const thOf = f => THREADS.filter(t => t.path === f.path);
 const ORPHANS = THREADS.filter(t => !FILES.some(f => f.path === t.path));
 const ROUND = D.round && D.round.label ? D.round : null;
@@ -136,7 +139,7 @@ const EVENTS = LOCAL ? [['QUESTIONS', 'Questions'], ['FIX', 'Fix these'], ['APPR
 
 const S = {cur: START.id, viewed: new Set(), collapsed: new Set(FILES.filter(f => f.generated).map(f => f.id)), edits: {}, dec: {}, event: LOCAL ? 'FIX' : 'COMMENT', ready: false,
   own: [], nid: 0, posted: {}, err: {}, busy: '', copied: '', flash: '', status: '', review: (D.review && D.review.body) || '', reviewUrl: '', reviewErr: '', reviewWarn: '',
-  pv: {}, thOpen: {}, cmc: {}, res: {}, desc: !!D.pr_body, onlyRound: false, exp: {}, ft: {}, focusKey: '', gen: LV ? LV.gen : 0, upd: null, updSig: '', dot: false, pulse: 0, note: '', stale: false, liveErr: ''};
+  pv: {}, navKey: '', thOpen: {}, cmc: {}, res: {}, desc: !!D.pr_body, onlyRound: false, exp: {}, ft: {}, focusKey: '', gen: LV ? LV.gen : 0, upd: null, updSig: '', dot: false, pulse: 0, note: '', stale: false, liveErr: ''};
 /* Restore saved edits, decisions and your own comments: from serve.py when served, else from this browser. */
 const STORE = 'walkthrough:' + (D.url || D.title) + ':' + ((D.review && D.review.head) || '') + ':' + (ROUND ? ROUND.label : '');
 const SAVED = D.saved || (() => { try { return JSON.parse(localStorage.getItem(STORE) || 'null'); } catch (e) { return null; } })();
@@ -283,6 +286,57 @@ function header() {
     (D.pr_body && S.desc ? '<section class="panel desc md" aria-label="PR description">' + md(D.pr_body) + '</section>' : '');
 }
 
+/* every draft comment, yours and Claude's, in the order the page shows them: [file, hunk, row, place within the row] */
+function draftList() {
+  const rowAt = (f, test) => { for (let h = 0; h < (f.diff || []).length; h++) { const i = f.diff[h].rows.findIndex(test); if (i >= 0) return [h, i]; } return null; };
+  const lineAt = (f, side, line) => rowAt(f, r => side === 'LEFT' ? r[0] === '-' && r[2] === line : r[0] !== '-' && r[3] === line);
+  const out = [];
+  const add = (key, fid, at, sub, skip, thread) => {
+    const f = byId[fid], hidden = S.onlyRound && !!f && (!inRound(f) || (!thread && at[0] >= 0 && !f.diff[at[0]].rows.some(r => r[4])));
+    out.push({key, fid, thread, hidden, skip: skip || hidden, pos: [f ? idxOf(fid) : -1, at[0], at[1], sub]});
+  };
+  const inThread = (key, t, skip) => { const f = FILES.find(x => x.path === t.path); add(key, f ? f.id : '', (f && lineAt(f, t.side, t.line)) || [-1, THREADS.indexOf(t)], 0, skip, t); };
+  CM.forEach(c => {
+    if (c.outdated) return;
+    const t = threadOf(c), skip = stateOf(c) === 'dismissed';
+    if (t) inThread(c.key, t, skip); else add(c.key, c.fid, lineAt(byId[c.fid], 'RIGHT', c.line) || [-1, 0], 1, skip);
+  });
+  S.own.forEach(o => {
+    if (o.outdated) return;
+    if (o.kind === 'reply') { const t = THREADS.find(x => String(x.id) === String(o.thread)); if (t) inThread(o.key, t); }
+    else add(o.key, o.fid, o.kind === 'file' ? [-2, 0] : [o.h, o.hi], 2);
+  });
+  return out.sort((a, b) => a.pos[0] - b.pos[0] || a.pos[1] - b.pos[1] || a.pos[2] - b.pos[2] || a.pos[3] - b.pos[3]);
+}
+function gotoDraft(key) {
+  const d = draftList().find(x => x.key === key);
+  if (!d) return;
+  if (d.hidden) S.onlyRound = false;
+  if (d.fid) { S.cur = d.fid; S.collapsed.delete(d.fid); }
+  if (d.thread) S.cmc['th-' + d.thread.id] = false;
+  S.navKey = key; S.flash = scrollTo = 'cm-' + key;
+}
+/* the next or previous draft from the one you were last on, wrapping around; dismissed ones are passed over */
+function stepDraft(dir) {
+  const L = draftList(), n = L.length;
+  let i = L.findIndex(d => d.key === S.navKey);
+  if (i < 0) i = dir > 0 ? -1 : n;
+  for (let k = 1; k <= n; k++) {
+    const d = L[(((i + dir * k) % n) + n) % n];
+    if (!d.skip) { gotoDraft(d.key); const shown = L.filter(x => !x.skip); S.status = 'Draft comment ' + (shown.indexOf(d) + 1) + ' of ' + shown.length; return; }
+  }
+}
+/* Prev and Next on a comment's header, stepping from that comment */
+function cardNav(key) {
+  const L = draftList().filter(d => !d.skip), at = L.findIndex(d => d.key === key), off = L.length > (at < 0 ? 0 : 1) ? '' : ' disabled';
+  return '<span class="cmnav">' + btn('prevcm', key, 'btn sm', '&#8593;', 'prevcm-' + key, 'title="Previous draft comment (p)" aria-label="Previous draft comment"' + off) +
+    '<span>' + (at < 0 ? '&ndash;' : at + 1) + '/' + L.length + '</span>' + btn('nextcm', key, 'btn sm', '&#8595;', 'nextcm-' + key, 'title="Next draft comment (n)" aria-label="Next draft comment"' + off) + '</span>';
+}
+function walkButton() {
+  const L = draftList().filter(d => !d.skip);
+  return L.length ? '<div>' + btn('gocm', L[0].key, 'btn sm', 'Walk through ' + L.length + ' draft' + (L.length === 1 ? '' : 's') + ' &#8595;', 'walk') + '</div>' : '';
+}
+
 function sidebar() {
   const p = totalPending();
   const secs = (FOCUS.length ? '<li>' + btn('sec', 'sec-focus', 'nv', '<span class="nvt">Where to spend your time</span><span class="nvm">' + FOCUS.length + ' areas</span>', 'nav-focus') + '</li>' : '') +
@@ -409,13 +463,13 @@ function reviewBar() {
   const ownRows = S.own.map(o => '<li class="st-' + ownState(o) + '"><span class="chip you-chip">You</span>' +
     btn('jumpown', o.key, 'lnk', '<code class="ref">' + esc(base(ownPath(o))) + (o.kind === 'line' ? ':' + o.end.line : '') + '</code> ' + esc(ownLabel(o)) + ': ' + esc((o.body || '(empty)').split('\n')[0].slice(0, 80)), 'allo-' + o.key) +
     '<span class="stc ' + ownState(o) + '">' + STN[ownState(o)] + '</span></li>').join('');
-  return '<section class="panel rbar" id="sec-review" aria-label="' + (LOCAL ? 'Your review for Claude' : 'Pending review') + '"><h2>' + (LOCAL ? 'Your review for Claude' : 'Pending review') + '</h2>' +
+  return '<section class="panel rbar" id="sec-review" aria-label="' + (LOCAL ? 'Your review for Claude' : 'Pending review') + '"><h2>' + (LOCAL ? 'Your review for Claude' : 'Pending review') + '</h2>' + walkButton() +
     '<div class="rsum"><b>' + CM.length + ' Claude drafts</b>' + counts.map(x => sevChip(x[0], x[1] + ' ' + SEVN[x[0]])).join(' ') + (CM.some(c => c.outdated) ? '<span class="chip rnd-chip">' + CM.filter(c => c.outdated).length + ' outdated</span>' : '') + (S.own.length ? '<span class="chip you-chip">' + S.own.length + ' yours</span>' : '') +
     (THREADS.length ? '<span class="chip th-chip">' + THREADS.length + ' existing threads</span>' : '') +
     '<span class="mute">' + n + ' to send; Claude drafts: ' + ['approved', 'draft', 'dismissed'].map(s => countOf(s) + ' ' + (s === 'draft' ? 'undecided' : s)).join(', ') + '.</span></div>' +
     '<p class="ro">Select line numbers (click, drag, or click then shift-click) to add your own comment. Use Comment on file in a file header for the whole file.</p>' +
     '<ol class="alld">' + BYSEV.map(c => '<li class="st-' + stateOf(c) + '">' + sevChip(c.sev) +
-      btn('jump', c.outdated ? c.fid : c.fid + ':' + c.line + ':cm', 'lnk', '#' + c.n + ' <code class="ref">' + esc(base(byId[c.fid].path)) + ':' + c.line + '</code> ' + esc(c.title), 'all-' + c.key) +
+      btn(c.outdated ? 'jump' : 'gocm', c.outdated ? c.fid : c.key, 'lnk', (c.reply_to == null ? '' : 'Reply ') + '#' + c.n + ' <code class="ref">' + esc(base(byId[c.fid].path)) + ':' + c.line + '</code> ' + esc(c.title), 'all-' + c.key) +
       '<span class="stc ' + stateOf(c) + '">' + STN[stateOf(c)] + '</span></li>').join('') + ownRows + '</ol>' +
     '<label class="rbody"><span>' + (LOCAL ? 'Note for Claude (optional)' : 'Review summary, posted as the review body (optional)') + '</span><textarea class="draft rb" data-edit="__review" rows="3"' + (done ? ' readonly' : '') + '>' + esc(S.review) + '</textarea></label>' +
     '<div class="verdict" role="radiogroup" aria-label="Review verdict">' + EVENTS.map(([v, l]) => btn('event', v, 'vd' + (S.event === v ? ' on' : ''), l, 'ev-' + v, 'role="radio" aria-checked="' + (S.event === v) + '"' + (done ? ' disabled' : ''))).join('') +
@@ -459,11 +513,11 @@ const postedLink = u => '<span class="pok">' + (/^https/.test(u) ? '<a href="' +
 const chev = (key, label) => btn('cmc', key, 'chev', S.cmc[key] ? '&#9656;' : '&#9662;', 'cmc-' + key, 'aria-label="' + (S.cmc[key] ? 'Expand ' : 'Compress ') + label + '" aria-expanded="' + !S.cmc[key] + '"');
 function cmBox(c) {
   const st = stateOf(c), posted = S.posted[c.key], fl = S.flash === 'cm-' + c.key ? ' flash' : '';
-  const head = '<b>#' + c.n + '</b>' + sevChip(c.sev) + '<span class="ct">' + esc(c.title) + '</span><span class="stc ' + st + '">' + STN[st] + '</span>';
+  const head = '<b>#' + c.n + '</b>' + sevChip(c.sev) + replyChip(c) + '<span class="ct">' + esc(c.title) + '</span><span class="stc ' + st + '">' + STN[st] + '</span>';
   if (st === 'dismissed')
-    return '<div class="cm min ' + c.sev + fl + '" id="cm-' + c.key + '" role="group" aria-label="Dismissed draft ' + c.n + ' on ' + esc(c.ref) + '"><div class="ch">' + head + btn('restore', c.key, 'btn sm', 'Restore', 'restore-' + c.key) + '</div></div>';
+    return '<div class="cm min ' + c.sev + fl + '" id="cm-' + c.key + '" role="group" aria-label="Dismissed draft ' + c.n + ' on ' + esc(c.ref) + '"><div class="ch">' + head + btn('restore', c.key, 'btn sm', 'Restore', 'restore-' + c.key) + cardNav(c.key) + '</div></div>';
   return '<div class="cm ' + c.sev + ' ' + st + fl + (S.cmc[c.key] ? ' cmc' : '') + '" id="cm-' + c.key + '" role="group" aria-label="Draft comment ' + c.n + ' on ' + esc(c.ref) + '">' +
-    '<div class="ch">' + chev(c.key, 'draft comment') + head + '</div>' + editor(c.key, c.key, txt(c), !!posted, 'Draft comment ' + c.n) +
+    '<div class="ch">' + chev(c.key, 'draft comment') + head + cardNav(c.key) + '</div>' + editor(c.key, c.key, txt(c), !!posted, 'Draft comment ' + c.n) +
     '<div class="acts">' + (st === 'posted' ? postedLink(posted)
       : (st === 'approved' ? btn('unapprove', c.key, 'btn sm', 'Unapprove', 'appr-' + c.key) : btn('approve', c.key, 'btn sm pri', 'Approve', 'appr-' + c.key)) +
         btn('dismiss', c.key, 'btn sm', 'Dismiss', 'dis-' + c.key) +
@@ -473,7 +527,7 @@ function cmBox(c) {
 function ownBox(o) {
   const st = ownState(o), posted = S.posted[o.key], fl = S.flash === 'cm-' + o.key ? ' flash' : '';
   return '<div class="cm own ' + st + fl + (S.cmc[o.key] ? ' cmc' : '') + '" id="cm-' + o.key + '" role="group" aria-label="Your comment, ' + esc(ownLabel(o)) + '">' +
-    '<div class="ch">' + chev(o.key, 'your comment') + '<span class="chip you-chip">You</span><span class="ct">' + esc(ownLabel(o)) + '</span><span class="stc ' + st + '">' + STN[st] + '</span>' + '</div>' +
+    '<div class="ch">' + chev(o.key, 'your comment') + '<span class="chip you-chip">You</span><span class="ct">' + esc(ownLabel(o)) + '</span><span class="stc ' + st + '">' + STN[st] + '</span>' + cardNav(o.key) + '</div>' +
     editor(o.key, 'own:' + o.key, o.body, !!posted, 'Your comment') +
     '<div class="acts">' + (st === 'posted' ? postedLink(posted)
       : (st === 'approved' ? btn('ownunapprove', o.key, 'btn sm', 'Unapprove', 'oappr-' + o.key) : btn('ownapprove', o.key, 'btn sm pri', 'Approve', 'oappr-' + o.key)) +
@@ -484,12 +538,13 @@ function ownBox(o) {
 function thBox(t, loose) {
   const who = [...new Set(t.comments.map(c => c.author))].join(', '), open = S.thOpen[t.id], long = t.comments.reduce((n, c) => n + c.body.length, 0) > 700;
   const replies = S.own.filter(o => o.kind === 'reply' && String(o.thread) === String(t.id)), resolved = t.resolved || S.res[t.id], canRes = t.mine && t.node && !t.resolved && D.post && D.post.repo && !LOCAL && !S.reviewUrl;
+  const agrees = CM.filter(c => !c.outdated && threadOf(c) === t);
   return '<div class="th' + (S.cmc['th-' + t.id] ? ' cmc' : '') + '" id="th-' + esc(t.id) + '" role="group" aria-label="Existing thread by ' + esc(who) + '"><div class="thh">' + chev('th-' + t.id, 'thread') + '<span class="thk">' + (LOCAL ? 'Earlier round' : 'Existing thread') + '</span><span>' + t.comments.length + ' comment' + (t.comments.length === 1 ? '' : 's') + ' by ' + esc(who) + '</span>' +
     (loose ? '<span class="chip">' + (t.line == null ? 'outdated, was line ' + esc(t.original_line) : 'line ' + esc(t.line) + ', outside the diff') + '</span>' : '') +
     (t.url ? '<a href="' + esc(t.url) + '" target="_blank" rel="noopener">open on GitHub</a>' : '') + (resolved ? '<span class="chip res-chip">' + (S.reviewUrl && S.res[t.id] ? 'Resolved' : t.resolved ? 'Resolved' : 'Will resolve on submit') + '</span>' : '') + '</div>' +
     '<div class="thl' + (long && !open ? ' clamp' : '') + '">' + t.comments.map(c => '<div class="thc"><div class="tha"><b>' + esc(c.author) + '</b> <span class="mute">' + esc(c.at || '') + '</span></div><div class="thb md">' + md(c.body) + '</div></div>').join('') + '</div>' +
     (long ? btn('thopen', t.id, 'lnk thmore', open ? 'Show less' : 'Show the whole thread', 'tho-' + t.id) : '') +
-    replies.map(ownBox).join('') +
+    agrees.map(cmBox).join('') + replies.map(ownBox).join('') +
     (t.id != null && !S.reviewUrl && (!replies.length || canRes) ? '<div class="acts">' + (replies.length ? '' : btn('reply', t.id, 'btn sm', 'Reply', 'rep-' + t.id)) + (canRes ? btn('resolve', t.id, 'btn sm', S.res[t.id] ? 'Undo resolve' : 'Resolve', 'res-' + t.id) : '') + '</div>' : '') + '</div>';
 }
 
@@ -553,7 +608,7 @@ function diffView(f) {
     body += gapView(f, hi, G[hi]) + '<div class="hh">' + esc(h.h) + '</div>';
     const L = langOf(f.path), so = {}, sn = {};  // open block comment / string on the old and new side
     h.rows.forEach((r, i) => {
-      const [t, code, o, n, fresh] = r, here = n === '' || t === '-' ? [] : cms.filter(c => c.line === n);
+      const [t, code, o, n, fresh] = r, here = n === '' || t === '-' ? [] : cms.filter(c => c.line === n && !threadOf(c));
       const th = (t === '-' ? at('LEFT', o) : at('RIGHT', n)).filter(x => !placed.has(x));
       th.forEach(x => placed.add(x));
       const mine = own.filter(x => x.kind === 'line' && x.h === hi && x.hi === i);
@@ -598,7 +653,7 @@ function copyText(s) {
   const fb = () => { const ta = document.createElement('textarea'); ta.value = s; ta.style.position = 'fixed'; ta.style.opacity = '0'; document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); } catch (e) {} ta.remove(); };
   if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(s).catch(fb); else fb();
 }
-const reviewText = () => S.review + '\n\n' + pending().map(c => '#' + c.n + ' [' + SEVN[c.sev] + '] ' + c.ref + ' - ' + c.title + '\n\n' + txt(c)).concat(
+const reviewText = () => S.review + '\n\n' + pending().map(c => '#' + c.n + ' [' + SEVN[c.sev] + '] ' + c.ref + (c.reply_to == null ? '' : ' (reply)') + ' - ' + c.title + '\n\n' + txt(c)).concat(
   ownPending().map(o => '[You] ' + ownRef(o) + ' - ' + ownLabel(o) + '\n\n' + o.body)).join('\n\n');
 const ownByKey = k => S.own.find(o => o.key === k);
 function addOwn(o) { o.key = 'u' + (++S.nid); o.body = ''; o.dec = 'approved'; S.own.push(o); S.focusKey = 'own:' + o.key; S.pv[o.key] = false; return o; }
@@ -611,7 +666,7 @@ function expand(fid, g, dir) {
   if (dir === 'all') e.top = 1e9; else e[dir] += 20;
 }
 
-let scrollTo = null;
+let scrollTo = null, focusNext = '';
 function act(a, id) {
   if (a === 'jump') {
     const [fid, line, cm] = id.split(':');
@@ -620,7 +675,8 @@ function act(a, id) {
     else scrollTo = 'file-' + fid;
     S.status = 'Showing ' + base(byId[fid].path) + (line ? ' line ' + line : '');
   }
-  else if (a === 'jumpown') { const o = ownByKey(id); if (o && byId[o.fid]) { S.cur = o.fid; S.collapsed.delete(o.fid); S.flash = scrollTo = 'cm-' + o.key; } }
+  else if (a === 'jumpown' || a === 'gocm') gotoDraft(id);
+  else if (a === 'nextcm' || a === 'prevcm') { if (id) S.navKey = id; stepDraft(a === 'nextcm' ? 1 : -1); if (id) focusNext = a + '-' + S.navKey; }
   else if (a === 'mapsel') { S.cur = id; S.status = base(byId[id].path) + ' selected; its dependencies are highlighted'; }
   else if (a === 'sec') { scrollTo = id; S.status = 'Showing ' + id.slice(4); }
   else if (a === 'toggle') { S.collapsed.has(id) ? S.collapsed.delete(id) : S.collapsed.add(id); }
@@ -677,9 +733,9 @@ function payload() {
   const lineOwn = op.filter(o => o.kind === 'line').map(o => ({source: 'you', key: o.key, path: byId[o.fid].path, line: o.end.line, side: o.end.side,
     ...(o.start.line !== o.end.line || o.start.side !== o.end.side ? {start_line: o.start.line, start_side: o.start.side} : {}), body: o.body}));
   return {event: S.event, ready: S.ready, gen: S.gen, body: S.review,
-    comments: p.map(c => ({source: 'claude', key: c.key, title: c.title, path: byId[c.fid].path, line: c.line, side: 'RIGHT', body: txt(c)})).concat(lineOwn),
+    comments: p.filter(c => c.reply_to == null).map(c => ({source: 'claude', key: c.key, title: c.title, path: byId[c.fid].path, line: c.line, side: 'RIGHT', body: txt(c)})).concat(lineOwn),
     files: op.filter(o => o.kind === 'file').map(o => ({path: byId[o.fid].path, body: o.body})),
-    replies: op.filter(o => o.kind === 'reply').map(o => ({thread: o.thread, body: o.body})),
+    replies: p.filter(c => c.reply_to != null).map(c => ({source: 'claude', thread: c.reply_to, body: txt(c)})).concat(op.filter(o => o.kind === 'reply').map(o => ({thread: o.thread, body: o.body}))),
     resolves: Object.keys(S.res).filter(k => S.res[k]),
     keys: p.map(c => c.key).concat(op.map(o => o.key))};
 }
@@ -728,6 +784,11 @@ document.addEventListener('mouseup', () => {
   act('ownrange', [d.fid, d.h, d.i0, d.i1].join('|'));
 });
 
+document.addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey || (e.target.closest && e.target.closest('textarea, input, select'))) return;
+  if (e.key === 'n' || e.key === 'p') { e.preventDefault(); act(e.key === 'n' ? 'nextcm' : 'prevcm'); }
+});
+
 /* ---------- map edges ---------- */
 function drawEdges() {
   const map = document.querySelector('#sec-map .map'); if (!map) return;
@@ -748,7 +809,8 @@ function drawEdges() {
 /* ---------- render ---------- */
 const root = document.getElementById('root');
 function render() {
-  const ae = document.activeElement, fk = ae && ae.dataset ? ae.dataset.fk : null, y = window.scrollY;
+  const ae = document.activeElement, fk = focusNext || (ae && ae.dataset ? ae.dataset.fk : null), y = window.scrollY;
+  focusNext = '';
   root.innerHTML = view();
   const fresh = S.focusKey; S.focusKey = '';
   if (!scrollTo) window.scrollTo(0, y);

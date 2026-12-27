@@ -58,6 +58,16 @@ Write `data.json` as JSON. This example is for a PR. For local changes, set `mod
 
 If every file has a draft, `smoke.js` uses the first file for both the posted-draft and collapsed-file checks. The collapsed file hides the draft and can trigger `saved: posted draft is read-only`. If that is the only failure, verify that the draft is read-only after expanding the file in a saved-state fixture. Resolve other render and smoke failures before serving.
 
+## Replies to existing comments
+
+When someone else's inline thread already makes the point, the draft agrees with it: add `reply_to`, the ID of the thread's first comment, and keep the body to a sentence, such as `Agreed - this also affects the CSV export.` Put it in `comments` of the file the thread is on, with `line` set to the thread's line, or the nearest new-side line. The page shows it inside the thread and posts it as a reply once approved.
+
+```json
+{ "reply_to": "2041234567", "line": 72, "sev": "important", "title": "Permanent errors", "body": "Agreed - a permanent error is retried here too." }
+```
+
+A review body or conversation comment has no thread to reply on: mention the agreement in the review summary.
+
 ## Fields for later rounds
 
 Set `"round": {"label": "Round 2", "note": "What changed since Round 1"}`. In local rounds, add `threads` for earlier comments and replies. The server fetches GitHub threads for PR rounds.

@@ -247,11 +247,13 @@ class Review:
             data["threads"], data["pr_body"] = self.fetch_threads(strict=True), plain(pr.get("body") or "")
             known = {f["path"] for f in data["files"]}
             anchor = {p: line_map(self.base_diff.get(p, []), new.get(p, [])) for p in known}
+            thread_ids = {str(t.get("id")) for t in data["threads"]}
             for f in data["files"]:
                 if f["path"] not in new:
                     f["gone"] = True
                 for c in f.get("comments", []):
-                    to = anchor[f["path"]].get(f"R:{c['line']}")
+                    deleted = c.get("reply_to") is not None and str(c["reply_to"]) not in thread_ids
+                    to = None if deleted else anchor[f["path"]].get(f"R:{c['line']}")
                     if to is None:
                         c["outdated"], c["was"] = True, c["line"]
                     else:
@@ -425,25 +427,35 @@ class Review:
                     print(f"  resolve thread {t}")
                 url = "dry-run"
             else:
-                payload = json.dumps({"commit_id": head, "event": event, "body": body, "comments": cs})
-                r = gh("api", "-X", "POST", f"repos/{repo}/pulls/{number}/reviews", "--input", "-", stdin=payload)
-                if r.returncode:
-                    return 502, {"error": (r.stderr or r.stdout).strip()[:500]}
-                url = json.loads(r.stdout).get("html_url", "") or "posted"
+                # GitHub refuses a COMMENT review with no body and no line comments, so replies and file comments go alone.
+                url = ""
+                if event != "COMMENT" or body or cs:
+                    payload = json.dumps({"commit_id": head, "event": event, "body": body, "comments": cs})
+                    r = gh("api", "-X", "POST", f"repos/{repo}/pulls/{number}/reviews", "--input", "-", stdin=payload)
+                    if r.returncode:
+                        return 502, {"error": (r.stderr or r.stdout).strip()[:500]}
+                    url = json.loads(r.stdout).get("html_url", "") or "posted"
                 # File comments and replies cannot be part of a review on the REST API; post them right after it.
                 for f in files:
                     r = gh("api", "-X", "POST", f"repos/{repo}/pulls/{number}/comments", "--input", "-",
                            stdin=json.dumps({"commit_id": head, "path": f["path"], "body": f["body"], "subject_type": "file"}))
                     if r.returncode:
                         errors.append(f"file comment on {f['path']}: {(r.stderr or r.stdout).strip()[:200]}")
+                    else:
+                        url = url or json.loads(r.stdout or "{}").get("html_url", "")
                 for rp in replies:
                     r = gh("api", "-X", "POST", f"repos/{repo}/pulls/{number}/comments/{rp['thread']}/replies", "-f", f"body={rp['body']}")
                     if r.returncode:
                         errors.append(f"reply to thread {rp['thread']}: {(r.stderr or r.stdout).strip()[:200]}")
+                    else:
+                        url = url or json.loads(r.stdout or "{}").get("html_url", "")
                 for t in resolves:
                     r = gh("api", "graphql", "-f", "query=mutation($t:ID!){resolveReviewThread(input:{threadId:$t}){thread{isResolved}}}", "-f", "t=" + self.resolvable[t])
                     if r.returncode:
                         errors.append(f"resolve thread {t}: {(r.stderr or r.stdout).strip()[:200]}")
+                if not url and errors and len(errors) == len(files) + len(replies) + len(resolves):
+                    return 502, {"error": "; ".join(errors)[:500]}  # nothing reached GitHub, so Submit stays available
+                url = url or "posted"
             s = self.read_state()
             s["submitted"], s["posted"] = url, keys
             self.write_state(s)
