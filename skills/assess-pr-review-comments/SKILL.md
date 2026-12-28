@@ -18,4 +18,4 @@ description: Assess PR review feedback on a specific comment or a PR's unresolve
 
 ## Reply on request
 
-Keep fixes local and replies in draft until the user authorizes a specific remote action. A request from the template's Reply control authorizes posting that edited draft only. Verify the repository, PR, and numeric review-comment ID before posting, then return the posted reply link. Pass multiline text verbatim, for example from a file with `gh api repos/<owner>/<repo>/pulls/<pr>/comments/<id>/replies -F body=@<draft-file>`.
+Keep fixes local and replies in draft until the user authorizes a specific remote action. The template's Reply control adds `Thread <n> - reply with: "<text>"` to the user's message, once per reply. Each one authorizes posting that text, without the outer quotes, to thread `<n>` of the report only. Take the repository, PR, and comment from the report's `DATA`, verify the numeric review-comment ID before posting, then return the posted reply link. Pass multiline text verbatim, for example from a file with `gh api repos/<owner>/<repo>/pulls/<pr>/comments/<id>/replies -F body=@<draft-file>`.
