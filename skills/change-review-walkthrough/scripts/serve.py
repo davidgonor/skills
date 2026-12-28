@@ -258,7 +258,7 @@ class Review:
                         c["outdated"], c["was"] = True, c["line"]
                     else:
                         c["line"] = to
-            for x in data.get("focus", []):
+            for x in data.get("focus", []) + data.get("judgment", []):
                 m = anchor.get(next((f["path"] for f in data["files"] if f["id"] == x["file"]), ""), {})
                 to = m.get(f"R:{x['line']}")
                 if to is None:
@@ -267,13 +267,16 @@ class Review:
                     x["line"] = to
                     if "lines" in x:
                         x["lines"] = [m[k] for k in (f"R:{n}" for n in x["lines"]) if m.get(k) is not None]
+            # a file is routine only as it was read: one that changed since leaves its skim group
+            code = lambda hunks: [(r[0], r[1]) for h in hunks for r in h["rows"]]
+            same = {f["id"] for f in data["files"] if code(self.base_diff.get(f["path"], [])) == code(new.get(f["path"], []))}
+            for g in data.get("skim", []):
+                g["files"] = [i for i in g["files"] if i in same]
             added = [p for p in new if p not in known]
             for p in added:
-                data["files"].append({"id": self.new_ids.setdefault(p, f"n{len(self.new_ids) + 1}"), "path": p, "group": "_new", "deps": [],
+                data["files"].append({"id": self.new_ids.setdefault(p, f"n{len(self.new_ids) + 1}"), "path": p, "deps": [],
                                       "generated": False, "what": "Added to the PR after this walkthrough was written.",
                                       "why": "It has no walkthrough notes. Read it from the diff.", "added": [], "lost": [], "checks": [], "comments": []})
-            if added:
-                data["groups"] = data.get("groups", []) + [{"id": "_new", "name": "Added after the walkthrough"}]
             behind = commits_after(pr, self.written) if head != self.written else 0
             round_text = self.base_round
             if head != self.written:

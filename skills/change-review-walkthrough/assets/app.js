@@ -1,8 +1,10 @@
-/* Data shape is documented in the skill's SKILL.md. render.py attaches each file's full diff as f.diff
+/* Data shape is documented in references/page-data.md. render.py attaches each file's full diff as f.diff
    (rows are [sign, code, old line, new line, changed-this-round flag]). Nothing leaves this page unless
    it is served by serve.py and you confirm the submit. */
 const D = JSON.parse(document.getElementById('data').textContent);
-const GROUPS = D.groups, FILES = D.files, BASE = D.base || 'base', LIVE = !!D.post, FOCUS = D.focus || [];
+const FILES = D.files, BASE = D.base || 'base', LIVE = !!D.post, FOCUS = D.focus || [];
+/* JUDGE: questions only the reviewer can answer. Pages built before it existed have focus items instead. */
+const JUDGE = D.judgment || null;
 const LOCAL = D.mode === 'local';
 const byId = Object.fromEntries(FILES.map(f => [f.id, f]));
 const idxOf = id => FILES.findIndex(f => f.id === id);
@@ -131,15 +133,20 @@ const THREADS = D.threads || [];
 const threadOf = c => c.reply_to == null ? null : THREADS.find(t => String(t.id) === String(c.reply_to));
 const replyChip = c => c.reply_to == null ? '' : '<span class="chip th-chip">Reply</span>';
 const thOf = f => THREADS.filter(t => t.path === f.path);
+/* files safe to skim; one with a draft or a thread is never routine, even when the thread arrived after the page was written */
+const SKIM = (D.skim || []).map(g => ({...g, files: g.files.map(id => byId[id]).filter(f => f && !f.gone && !(f.comments || []).length && !thOf(f).length)})).filter(g => g.files.length);
+const ROUTINE = new Set(SKIM.flatMap(g => g.files.map(f => f.id)));
 const ORPHANS = THREADS.filter(t => !FILES.some(f => f.path === t.path));
 const ROUND = D.round && D.round.label ? D.round : null;
 const LV = D.live || null;
 const inRound = f => (f.diff || []).some(h => h.rows.some(r => r[4]));
 const EVENTS = LOCAL ? [['QUESTIONS', 'Questions'], ['FIX', 'Fix these'], ['APPROVE', 'Looks good']] : [['COMMENT', 'Comment'], ['APPROVE', 'Approve'], ['REQUEST_CHANGES', 'Request changes']];
 
-const S = {cur: START.id, viewed: new Set(), collapsed: new Set(FILES.filter(f => f.generated).map(f => f.id)), edits: {}, dec: {}, event: LOCAL ? 'FIX' : 'COMMENT', ready: false,
+/* The page has three stages: brief (where to look), review (one file at a time) and send (what goes out). */
+const STAGES = [['brief', 'Brief'], ['review', 'Review'], ['send', 'Send']];
+const S = {stage: 'brief', cur: START.id, viewed: new Set(), collapsed: new Set(FILES.filter(f => f.generated).map(f => f.id)), edits: {}, dec: {}, event: LOCAL ? 'FIX' : 'COMMENT', ready: false,
   own: [], nid: 0, posted: {}, err: {}, busy: '', copied: '', flash: '', status: '', review: (D.review && D.review.body) || '', reviewUrl: '', reviewErr: '', reviewWarn: '',
-  pv: {}, navKey: '', thOpen: {}, cmc: {}, res: {}, desc: !!D.pr_body, onlyRound: false, exp: {}, ft: {}, focusKey: '', gen: LV ? LV.gen : 0, upd: null, updSig: '', dot: false, pulse: 0, note: '', stale: false, liveErr: ''};
+  ed: {}, navKey: '', thOpen: {}, cmc: {}, res: {}, desc: false, descAll: false, sk: {}, onlyRound: false, exp: {}, ft: {}, focusKey: '', gen: LV ? LV.gen : 0, upd: null, updSig: '', dot: false, pulse: 0, note: '', stale: false, liveErr: ''};
 /* Restore saved edits, decisions and your own comments: from serve.py when served, else from this browser. */
 const STORE = 'walkthrough:' + (D.url || D.title) + ':' + ((D.review && D.review.head) || '') + ':' + (ROUND ? ROUND.label : '');
 const SAVED = D.saved || (() => { try { return JSON.parse(localStorage.getItem(STORE) || 'null'); } catch (e) { return null; } })();
@@ -148,7 +155,7 @@ if (SAVED) {
   if (typeof SAVED.review === 'string') S.review = SAVED.review;
   if (SAVED.event && EVENTS.some(e => e[0] === SAVED.event)) S.event = SAVED.event;
   Object.assign(S.res, SAVED.res || {}); S.ready = !!SAVED.ready; S.own = Array.isArray(SAVED.own) ? SAVED.own.filter(o => o && o.key && (byId[o.fid] || o.kind === 'reply')) : []; S.nid = SAVED.nid || S.own.length;
-  (SAVED.viewed || []).forEach(id => { if (byId[id]) { S.viewed.add(id); S.collapsed.add(id); } });
+  (SAVED.viewed || []).forEach(id => { if (byId[id]) S.viewed.add(id); });
   S.reviewUrl = SAVED.reviewUrl || '';
   (SAVED.posted || []).forEach(k => { S.posted[k] = S.reviewUrl || 'posted'; });
 }
@@ -196,7 +203,7 @@ const txt = c => S.edits[c.key] !== undefined ? S.edits[c.key] : c.body;
 /* Claude's drafts start undecided; yours start approved, since you wrote them. Only approved ones are sent. */
 const stateOf = c => S.posted[c.key] ? 'posted' : c.outdated ? 'outdated' : S.dec[c.key] || 'draft';
 const ownState = o => S.posted[o.key] ? 'posted' : o.outdated ? 'outdated' : o.dec || 'approved';
-const STN = {draft: 'Draft', approved: 'Approved', dismissed: 'Dismissed', outdated: 'Outdated', posted: LOCAL ? 'Sent' : 'Posted'};
+const STN = {draft: 'Not decided', approved: 'Added to review', dismissed: 'Skipped', outdated: 'Outdated', posted: LOCAL ? 'Sent' : 'Posted'};
 const pending = () => CM.filter(c => stateOf(c) === 'approved' && txt(c).trim());  // an outdated draft is never 'approved', so it is never posted
 const ownPending = () => S.own.filter(o => ownState(o) === 'approved' && o.body.trim());
 const countOf = s => CM.filter(c => stateOf(c) === s).length;
@@ -265,25 +272,30 @@ function md(src) {
 
 const stat = f => '<span class="stat"><span class="a">+' + (f.add || 0) + '</span> <span class="d">-' + (f.del || 0) + '</span></span>';
 const sevChip = (s, label) => '<span class="sev ' + s + '">' + (label || SEVN[s]) + '</span>';
-const sevBadges = id => SEV.filter(s => cmOf(id).some(c => c.sev === s)).map(s => sevChip(s, cmOf(id).filter(c => c.sev === s).length + ' ' + SEVN[s])).join(' ');
-const ownBadge = id => { const n = S.own.filter(o => o.fid === id).length; return n ? '<span class="chip you-chip">' + n + ' yours</span>' : ''; };
 const goneBadge = f => f.gone ? '<span class="chip rnd-chip">no longer in the PR</span>' : '';
 const roundBadge = f => ROUND && inRound(f) ? '<span class="chip rnd-chip">changed in ' + esc(ROUND.label) + '</span>' : '';
 const btn = (a, id, cls, inner, key, attrs) => '<button type="button" class="' + cls + '" data-act="' + a + '" data-id="' + esc(id || '') + '" data-fk="' + esc(key || a + '-' + (id || '')) + '" ' + (attrs || '') + '>' + inner + '</button>';
-/* textarea height that fits the draft without scrolling (about 95 mono chars per line at the comment width) */
-const rowsFor = s => s.split('\n').reduce((n, l) => n + Math.max(1, Math.ceil(l.length / 95)), 1);
-const list = a => a.map(x => '<li>' + esc(x) + '</li>').join('');
+/* textarea height that fits the draft without scrolling (about 95 characters per line at the comment width) */
+const rowsFor = s => Math.max(3, s.split('\n').reduce((n, l) => n + Math.max(1, Math.ceil(l.length / 95)), 1));
+const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
+const list = a => a.map(x => '<li>' + inline(x) + '</li>').join('');
 const where = LOCAL ? 'Claude' : (D.post ? D.post.repo + '#' + D.post.number : '');
 
 /* ---------- views ---------- */
+function progress() {
+  const t = CM.filter(c => !c.outdated), d = t.filter(c => stateOf(c) !== 'draft').length;
+  if (!t.length) return '<div class="prog"><span>' + S.viewed.size + ' of ' + plural(FILES.length, 'file') + ' viewed</span></div>';
+  return '<div class="prog">' + (t.length <= 12 ? '<span class="segs" aria-hidden="true">' + t.map(c => '<i class="' + stateOf(c) + '"></i>').join('') + '</span>' : '') +
+    '<span>' + d + ' of ' + plural(t.length, 'draft') + ' decided</span></div>';
+}
+const sendLabel = () => { const n = totalPending(); return 'Send' + (n ? ' (' + n + ')' : ''); };
+const isUrl = u => /^https?:\/\//.test(u || '');
 function header() {
-  const d = S.viewed.size, t = FILES.length;
-  return '<header class="head"><div><h1>' + esc(D.title) + (/^https?:\/\//.test(D.url || '') ? ' <a class="prlink" href="' + esc(D.url) + '" target="_blank" rel="noopener">' + esc(D.ref || D.url) + '</a>' : '') + '</h1>' +
-    (LIVE ? '<p class="hub"><a href="../../">&#8592; All walkthroughs</a></p>' : '') +
-    '<p class="src">' + esc(D.source) + ' ' + t + ' files, +' + T.add + ' -' + T.del + '.' + (ROUND ? ' <b>' + esc(ROUND.label) + '</b>' + (ROUND.note ? ': ' + esc(ROUND.note) : '') : '') + '</p>' +
-    (D.pr_body ? btn('desc', '', 'lnk desct', (S.desc ? '&#9662; Hide' : '&#9656; Show') + ' PR description', 'desc', 'aria-expanded="' + S.desc + '"') : '') + '</div>' +
-    '<div class="prog"><div class="meter" role="progressbar" aria-valuemin="0" aria-valuemax="' + t + '" aria-valuenow="' + d + '" aria-label="Files viewed"><span style="width:' + (d / t * 100) + '%"></span></div><span>' + d + ' of ' + t + ' viewed</span></div></header>' +
-    (D.pr_body && S.desc ? '<section class="panel desc md" aria-label="PR description">' + md(D.pr_body) + '</section>' : '');
+  return '<header class="top"><div class="ttl">' + (LIVE ? '<a class="hub" href="../../" aria-label="All walkthroughs" title="All walkthroughs">&#8592;</a>' : '') + '<span class="tname">' + esc(D.title) + '</span>' +
+    (isUrl(D.url) ? '<a class="prlink" href="' + esc(D.url) + '" target="_blank" rel="noopener">' + esc(D.ref || D.url) + '</a>' : '<span class="mute">' + (LOCAL ? 'Local changes' : '') + '</span>') + (ROUND ? '<span class="chip rnd-chip">' + esc(ROUND.label) + '</span>' : '') +
+    (D.pr_body && S.stage !== 'brief' ? btn('desc', '', 'txt sm', (S.desc ? 'Hide' : 'Show') + ' description', 'desc', 'aria-expanded="' + S.desc + '"') : '') + '</div>' +
+    '<nav class="stages" aria-label="Review stages">' + STAGES.map(([k, l]) => btn('stage', k, 'stg' + (S.stage === k ? ' on' : ''), k === 'send' ? sendLabel() : l, 'stage-' + k, S.stage === k ? 'aria-current="step"' : '')).join('') + '</nav>' + progress() + '</header>' +
+    (D.pr_body && S.desc && S.stage !== 'brief' ? '<section class="descp" aria-label="PR description"><h2>PR description</h2><div class="md">' + md(D.pr_body) + '</div></section>' : '');
 }
 
 /* every draft comment, yours and Claude's, in the order the page shows them: [file, hunk, row, place within the row] */
@@ -311,6 +323,7 @@ function draftList() {
 function gotoDraft(key) {
   const d = draftList().find(x => x.key === key);
   if (!d) return;
+  S.stage = d.fid ? 'review' : 'brief';  // a thread on a file outside the diff is listed on the brief
   if (d.hidden) S.onlyRound = false;
   if (d.fid) { S.cur = d.fid; S.collapsed.delete(d.fid); }
   if (d.thread) S.cmc['th-' + d.thread.id] = false;
@@ -332,34 +345,44 @@ function cardNav(key) {
   return '<span class="cmnav">' + btn('prevcm', key, 'btn sm', '&#8593;', 'prevcm-' + key, 'title="Previous draft comment (p)" aria-label="Previous draft comment"' + off) +
     '<span>' + (at < 0 ? '&ndash;' : at + 1) + '/' + L.length + '</span>' + btn('nextcm', key, 'btn sm', '&#8595;', 'nextcm-' + key, 'title="Next draft comment (n)" aria-label="Next draft comment"' + off) + '</span>';
 }
-function walkButton() {
-  const L = draftList().filter(d => !d.skip);
-  return L.length ? '<div>' + btn('gocm', L[0].key, 'btn sm', 'Walk through ' + L.length + ' draft' + (L.length === 1 ? '' : 's') + ' &#8595;', 'walk') + '</div>' : '';
+/* the next draft you have not decided on, after the one you were last on; wraps around */
+function nextOpen() {
+  const L = draftList(), open = d => { const c = CM.find(x => x.key === d.key); return !!c && stateOf(c) === 'draft'; };
+  let i = L.findIndex(d => d.key === S.navKey && d.fid === S.cur);
+  if (i < 0) i = L.findIndex(d => d.pos[0] >= idxOf(S.cur)) - 1;
+  if (i < -1) i = -1;
+  for (let k = 1; k <= L.length; k++) { const d = L[(i + k) % L.length]; if (open(d)) return d.key; }
+  return '';
+}
+function nextButton() {
+  if (S.reviewUrl) return '';
+  const k = nextOpen(), here = cmOf(S.cur).some(c => stateOf(c) === 'draft'), cls = 'btn' + (here ? '' : ' pri');
+  return k ? btn('nextopen', '', cls, 'Next draft', 'nextopen') : btn('stage', 'send', cls, 'Choose verdict', 'nextopen');
 }
 
 function sidebar() {
-  const p = totalPending();
-  const secs = (FOCUS.length ? '<li>' + btn('sec', 'sec-focus', 'nv', '<span class="nvt">Where to spend your time</span><span class="nvm">' + FOCUS.length + ' areas</span>', 'nav-focus') + '</li>' : '') +
-    '<li>' + btn('sec', 'sec-review', 'nv', '<span class="nvt">' + (LOCAL ? 'Your review for Claude' : 'Pending review') + '</span><span class="nvm">' + p + ' to send, ' + countOf('draft') + ' undecided</span>', 'nav-review') + '</li>' +
-    '<li>' + btn('sec', 'sec-map', 'nv', '<span class="nvt">Dependency map</span><span class="nvm">' + FILES.length + ' files, ' + GROUPS.length + ' groups</span>', 'nav-map') + '</li>';
   const shown = FILES.filter(f => !S.onlyRound || inRound(f));
-  const files = shown.map(f =>
-    '<li>' + btn('jump', f.id, 'sf' + (S.viewed.has(f.id) ? ' done' : '') + (f.id === S.cur ? ' sel' : ''),
-      '<span class="ord"><span>' + (idxOf(f.id) + 1) + '</span></span><span class="nm">' + esc(base(f.path)) + '</span><span class="dir">' + esc(dirOf(f.path)) + '</span>' +
-      '<span class="row2">' + stat(f) + (f === START ? '<span class="start">start here</span>' : '') + (f.generated ? '<span class="chip">generated</span>' : '') + goneBadge(f) + roundBadge(f) + sevBadges(f.id) + ownBadge(f.id) +
-      (thOf(f).length ? '<span class="chip th-chip">' + thOf(f).length + ' existing</span>' : '') + '</span>', 'side-' + f.id) + '</li>').join('');
-  return '<nav class="panel side" aria-label="Jump to"><h2>Jump to</h2><ol class="nvsec">' + secs + '</ol>' +
-    (ROUND ? btn('onlyround', '', 'viewed rndf' + (S.onlyRound ? ' on' : ''), (S.onlyRound ? '&#9745;' : '&#9744;') + ' Only changes from ' + esc(ROUND.label), 'onlyround', 'aria-pressed="' + S.onlyRound + '"') : '') +
-    '<h3 class="nvh">Files in review order</h3><ol>' + files + '</ol></nav>';
+  const files = shown.map(f => {
+    const ds = cmOf(f.id), left = ds.filter(c => stateOf(c) === 'draft').length, own = S.own.filter(o => o.fid === f.id).length, th = thOf(f).length;
+    const facts = [left ? '<b>' + left + ' to decide</b>' : ds.length ? 'Decided' : '', own ? own + ' yours' : '', th ? plural(th, 'thread') : '', f.generated ? 'generated' : '', ROUTINE.has(f.id) ? 'safe to skim' : '', f.gone ? 'no longer in the PR' : '', ROUND && inRound(f) ? 'changed in ' + esc(ROUND.label) : ''].filter(Boolean);
+    return '<li>' + btn('jump', f.id, 'sf' + (S.viewed.has(f.id) ? ' done' : '') + (f.id === S.cur ? ' sel' : ''),
+      '<span class="ord"><span>' + (idxOf(f.id) + 1) + '</span></span><span class="sfb"><span class="nm">' + esc(base(f.path)) + '</span><span class="dir">' + esc(dirOf(f.path)) + '</span>' + (facts.length ? '<span class="facts">' + facts.join(', ') + '</span>' : '') + '</span>',
+      'side-' + f.id, f.id === S.cur ? 'aria-current="true"' : '') + '</li>';
+  }).join('');
+  return '<nav class="side" aria-label="Files in review order"><h2>Review route</h2><p class="ro">' + S.viewed.size + ' of ' + FILES.length + ' viewed</p>' +
+    (ROUND ? btn('onlyround', '', 'tog' + (S.onlyRound ? ' on' : ''), '<i class="bx" aria-hidden="true"></i>Only changes from ' + esc(ROUND.label), 'onlyround', 'aria-pressed="' + S.onlyRound + '"') : '') +
+    '<ol>' + files + '</ol></nav>';
 }
 
 /* ---------- the PR moving under an open review ---------- */
 function liveBar() {
   if (!LV || !LIVE || S.reviewUrl) return '';
-  if (S.stale) return '<div class="panel live" role="alert"><p><b>This page is out of date.</b> The walkthrough was refreshed elsewhere, so nothing here is saved until you reload.</p>' + btn('reload', '', 'btn sm pri', 'Reload', 'reload') + '</div>';
+  if (S.stale) return '<div class="live" role="alert"><p><b>This page is out of date.</b> The walkthrough was refreshed elsewhere, so nothing here is saved until you reload.</p>' + btn('reload', '', 'btn sm pri', 'Reload', 'reload') + '</div>';
   const out = CM.filter(c => c.outdated).length + S.own.filter(o => o.outdated).length;
-  let h = '';
-  if (LV.head !== LV.written) h += '<div class="panel live" role="note"><p>The summary, file notes and findings were written at <code>' + esc(LV.written) + '</code>. The PR is now at <code>' + esc(LV.head) + '</code>' +
+  const m = noticeModel();
+  let h = m && m.kind === 'changed' && !m.dot ? '<div class="banner"><p><b>This PR changed while you were reviewing:</b> ' + esc(m.short) + '. Refresh keeps your decisions, edits and comments.</p><div class="acts">' +
+    btn('refresh', '', 'btn inv', S.busy === 'refresh' ? 'Refreshing...' : 'Refresh the diff', 'brefresh', S.busy ? 'disabled' : '') + btn('dismissnote', '', 'txt', 'Dismiss', 'bdis') + '</div></div>' : '';
+  if (LV.head !== LV.written) h += '<div class="live" role="note"><p>The summary, file notes and findings were written at <code>' + esc(LV.written) + '</code>. The PR is now at <code>' + esc(LV.head) + '</code>' +
     (LV.behind ? ', ' + LV.behind + ' commit' + (LV.behind === 1 ? '' : 's') + ' later' : '') + '. Lines changed since then are marked' + (out ? '; ' + out + ' draft' + (out === 1 ? ' is' : 's are') + ' outdated' : '') + '.</p></div>';
   return h;
 }
@@ -392,9 +415,21 @@ function noticeHtml(m) {
     btn('dismissnote', '', 'btn sm', 'Dismiss', 'tdis') + '</div></div>' : '';
   return card + btn('pill', '', 'nE-tab', '<i class="dot"></i> ' + (m.kind === 'err' ? 'Refresh failed' : 'PR changed' + (m.count ? ' &middot; ' + m.count : '')), 'pill', 'aria-expanded="' + !!S.pillOpen + '"');
 }
-let toastShown = '', said = '';
+let toastShown = '', said = '', barShown = '';
+/* the edge tab repeats the banner, so it only shows while the banner is scrolled out of view */
+function tabSide() {
+  const b = document.querySelector('#livebar .banner'), t = document.getElementById('livetoast');
+  if (t && t.classList) t.classList.toggle('dup', !!b && b.getBoundingClientRect().bottom > 0);
+}
 function paintLive() {
-  const el = document.getElementById('livebar'); if (el) el.innerHTML = liveBar();
+  const el = document.getElementById('livebar'), bar = liveBar();
+  if (el && bar !== barShown) {  // keep what you are reading in place when the banner comes or goes above it
+    const was = el.offsetHeight || 0, fk = el.contains && el.contains(document.activeElement) ? document.activeElement.dataset.fk : null;
+    barShown = bar; el.innerHTML = bar;
+    if (window.scrollY > was) window.scrollBy(0, (el.offsetHeight || 0) - was);
+    if (fk) { const n = el.querySelector('[data-fk="' + fk + '"]'); if (n) n.focus({preventScroll: true}); }
+  }
+  tabSide();
   const m = noticeModel(), t = document.getElementById('livetoast'), h = m ? noticeHtml(m) : '';
   if (t && h !== toastShown) {
     const had = t.contains && document.activeElement && t.contains(document.activeElement) ? document.activeElement.dataset.fk : null;
@@ -414,14 +449,15 @@ function paintLive() {
 /* A refresh reloads the page, so carry the reading position across it: the file or panel at the top of the window and how far into it
    you were, plus what you had open. A bare pixel offset would land on different content once the description or a file toggles. */
 function viewSnap() {
-  const el = [...document.querySelectorAll('section.file, #sec-focus, #sec-review, #sec-map')].find(e => e.getBoundingClientRect().bottom > 40);
-  return {at: el ? {id: el.id, off: Math.round(-el.getBoundingClientRect().top)} : null, cur: S.cur, collapsed: [...S.collapsed], desc: S.desc, onlyRound: S.onlyRound, thOpen: S.thOpen, cmc: S.cmc};
+  const el = [...document.querySelectorAll('section.file, #sec-brief, #sec-focus, #sec-skim, #sec-review')].find(e => e.getBoundingClientRect().bottom > 40);
+  return {at: el ? {id: el.id, off: Math.round(-el.getBoundingClientRect().top)} : null, stage: S.stage, cur: S.cur, collapsed: [...S.collapsed], desc: S.desc, onlyRound: S.onlyRound, thOpen: S.thOpen, cmc: S.cmc};
 }
 let restoreAt = null;
 (function restoreView() {
   let v = null; try { v = JSON.parse(sessionStorage.getItem('wt-view') || 'null'); sessionStorage.removeItem('wt-view'); } catch (e) {}
   if (!v) return;
   if (byId[v.cur]) S.cur = v.cur;
+  if (STAGES.some(x => x[0] === v.stage)) S.stage = v.stage;
   S.collapsed = new Set(v.collapsed.filter(id => byId[id])); S.desc = !!v.desc && !!D.pr_body; S.onlyRound = !!v.onlyRound && !!ROUND;
   S.thOpen = v.thOpen || {}; S.cmc = v.cmc || {}; restoreAt = v.at;
 })();
@@ -441,111 +477,141 @@ async function poll() {
   } catch (e) {}
 }
 
+function lineCode(f, line) {
+  for (const h of f.diff || []) { const x = h.rows.find(q => q[0] !== '-' && q[3] === line); if (x) return x[1].trim(); }
+  return '';
+}
 function focusView() {
   if (!FOCUS.length) return '';
-  return '<section class="panel focus" id="sec-focus" aria-label="Where to spend your time"><h2>Where to spend your time</h2><p class="mute">The changes most worth your attention, most important first. Click a reference to jump to the line.</p><ol>' +
+  return '<section id="sec-focus" aria-labelledby="h-focus"><h2 id="h-focus">Where to spend your time</h2><ol class="card focus">' +
     FOCUS.map((x, i) => {
-      const f = byId[x.file], rel = CM.filter(c => c.fid === x.file && !c.outdated && (x.lines || [x.line]).includes(c.line));
-      return '<li><span class="rk">' + (i + 1) + '</span><div><p class="ft">' + esc(x.title) + '</p><p class="why">' + esc(x.why) + '</p></div><div class="go">' +
-        (x.outdated ? '<code class="ref">' + esc(base(f.path)) + '</code><span class="rel">outdated: that line changed</span>' : btn('jump', x.file + ':' + x.line, 'lnk', '<code class="ref">' + esc(base(f.path)) + ':' + x.line + '</code>', 'focus-' + i)) +
-        (rel.length ? '<span class="rel">drafts ' + rel.map(c => '#' + c.n).join(', ') + '</span>' : '') + '</div></li>';
+      const f = byId[x.file], code = x.outdated ? '' : lineCode(f, x.line);
+      return '<li class="fi"><div class="fx"><h3>' + esc(x.title) + '</h3><p>' + inline(x.why) + '</p></div><div class="fc"><span class="ref">' + esc(base(f.path)) + (x.outdated ? '' : ':' + x.line) + '</span>' +
+        (x.outdated ? '<p class="ro">Outdated: that line changed.</p>' : code ? '<code class="snip">' + hl(code, langOf(f.path), {}) + '</code>' : '') + '</div>' +
+        btn('jump', x.file + (x.outdated ? '' : ':' + x.line), 'btn', 'Open', 'focus-' + i, 'aria-label="Open ' + esc(base(f.path)) + (x.outdated ? '' : ' line ' + x.line) + '"') + '</li>';
     }).join('') + '</ol></section>';
+}
+const asked = x => S.own.find(o => o.ask === x.question);
+function judgeView() {
+  const sevs = SEV.map(s => [s, CM.filter(c => c.sev === s && !c.outdated).length]).filter(x => x[1]), top = BYSEV.find(c => !c.outdated), n = sevs.reduce((a, x) => a + x[1], 0);
+  return '<section id="sec-focus" aria-labelledby="h-focus"><h2 id="h-focus">Needs your judgment</h2><p class="mute">' + (JUDGE.length ? 'The code can\'t answer these. What Claude could check itself is in its drafts.' : 'Nothing here. Claude found no open question about intent, rollout or risk that the code leaves to you.') + '</p>' +
+    (JUDGE.length ? '<ol class="card judge">' + JUDGE.map((x, i) => {
+      const f = byId[x.file], at = esc(base(f.path)) + (x.outdated ? '' : ':' + x.line), mine = asked(x);
+      return '<li class="ji"><div class="jq"><h3>' + inline(x.question) + '</h3><p>' + inline(x.risk) + '</p>' + (x.outdated ? '<p class="ro">The line this was about changed since.</p>' : '') +
+        '<div class="acts">' + btn('jump', x.file + (x.outdated ? '' : ':' + x.line), 'btn', 'Open <span class="mono">' + at + '</span>', 'judge-' + i, 'title="' + esc(f.path) + '"') +
+        (mine ? btn('jumpown', mine.key, 'txt', 'Go to your question', 'ask-' + i) : S.reviewUrl || f.gone ? '' : btn('ask', String(i), 'txt', LOCAL ? 'Ask Claude' : 'Ask the author', 'ask-' + i)) + '</div></div>' +
+        '<dl><div><dt>Claude checked</dt><dd>' + inline(x.checked) + '</dd></div><div><dt class="you">Only you can tell</dt><dd>' + inline(x.open) + '</dd></div></dl></li>';
+    }).join('') + '</ol>' : '') +
+    '<div class="card found"><p>' + (n ? '<b>Claude drafted ' + plural(n, 'comment') + ':</b> ' + sevs.map(([s, k]) => '<span class="sev ' + s + '">' + (['important', 'optional'].includes(s) ? k + ' ' + s : plural(k, s)) + '</span>').join(', ') : 'Claude has no comments on this change.') + '</p>' +
+    (top ? btn('gocm', top.key, 'txt', 'Go to the first ' + (top.sev === 'important' ? 'important ' : '') + 'one', 'found') : '') + '</div></section>';
+}
+function skimView() {
+  if (!SKIM.length) return '';
+  const n = ROUTINE.size, left = FILES.length - n;
+  return '<section id="sec-skim" aria-labelledby="h-skim"><h2 id="h-skim">Safe to skim</h2><p class="mute">' + n + ' of the ' + plural(FILES.length, 'file') + (n === 1 ? ' is' : ' are') + ' routine, with no drafts or threads. That leaves ' + left + ' to read.</p><ul class="card skim">' +
+    SKIM.map((g, i) => {
+      const done = g.files.every(f => S.viewed.has(f.id)), open = !!S.sk[i];
+      return '<li class="si' + (done ? ' seen' : '') + '"><div class="sx"><h3>' + inline(g.title) + ' <span class="mute">' + plural(g.files.length, 'file') + '</span></h3><p>' + inline(g.why) + '</p></div><div class="acts">' +
+        btn('skimshow', String(i), 'txt', (open ? 'Hide' : 'Show') + ' files', 'sks-' + i, 'aria-expanded="' + open + '"') + btn('skimview', String(i), 'btn', done ? 'Viewed' : 'Mark viewed', 'skv-' + i, 'aria-pressed="' + done + '"') + '</div>' +
+        (open ? '<ul class="sl">' + g.files.map(f => '<li>' + btn('jump', f.id, 'ref lnk', esc(f.path), 'skf-' + f.id) + ' ' + stat(f) + '</li>').join('') + '</ul>' : '') + '</li>';
+    }).join('') + '</ul></section>';
+}
+function briefView() {
+  const long = (D.pr_body || '').length > 900, next = FILES.find(f => !S.viewed.has(f.id) && !ROUTINE.has(f.id)) || FILES.find(f => !S.viewed.has(f.id)) || START;
+  return '<main class="page" id="sec-brief"><section class="hero"><div class="hx"><h1>' + esc(D.title) + '</h1>' +
+    (ROUND && ROUND.note ? '<p><b>' + esc(ROUND.label) + '</b>: ' + esc(ROUND.note) + '</p>' : '') +
+    (D.pr_body ? '<h2 class="dh">PR description</h2><div class="md bdesc' + (long && !S.descAll ? ' clamp' : '') + '">' + md(D.pr_body) + '</div>' + (long ? btn('descall', '', 'txt', S.descAll ? 'Show less' : 'Show the whole description', 'descall') : '') : '') + '</div>' +
+    '<div class="hs">' + btn('jump', next.id, 'btn pri big', (S.viewed.size ? 'Continue with ' : 'Start with ') + esc(base(next.path)), 'start') +
+    '<p class="ro">' + esc(D.source) + '</p><p class="ro">' + plural(FILES.length, 'file') + ', ' + plural(T.add, 'line') + ' added, ' + T.del + ' removed</p></div></section>' +
+    (JUDGE ? judgeView() : focusView()) + skimView() + orphanView() + '</main>';
 }
 
 const consequence = () => !LOCAL ? '' : S.event === 'QUESTIONS' ? 'Claude answers in the next round and changes no code.'
   : S.event === 'FIX' ? 'Claude applies your approved comments and opens the next round, reviewing only what changed.'
   : 'Claude commits, pushes and opens a ' + (S.ready ? 'ready-for-review' : 'draft') + ' PR.';
 
-function reviewBar() {
-  const p = pending(), op = ownPending(), n = p.length + op.length, counts = SEV.map(s => [s, CM.filter(c => c.sev === s).length]).filter(x => x[1]);
-  const done = !!S.reviewUrl;
-  const canSubmit = LIVE && !done && S.busy !== 'review' && (n || S.event === 'APPROVE' || S.review.trim());
-  const ownRows = S.own.map(o => '<li class="st-' + ownState(o) + '"><span class="chip you-chip">You</span>' +
-    btn('jumpown', o.key, 'lnk', '<code class="ref">' + esc(base(ownPath(o))) + (o.kind === 'line' ? ':' + o.end.line : '') + '</code> ' + esc(ownLabel(o)) + ': ' + esc((o.body || '(empty)').split('\n')[0].slice(0, 80)), 'allo-' + o.key) +
-    '<span class="stc ' + ownState(o) + '">' + STN[ownState(o)] + '</span></li>').join('');
-  return '<section class="panel rbar" id="sec-review" aria-label="' + (LOCAL ? 'Your review for Claude' : 'Pending review') + '"><h2>' + (LOCAL ? 'Your review for Claude' : 'Pending review') + '</h2>' + walkButton() +
-    '<div class="rsum"><b>' + CM.length + ' Claude drafts</b>' + counts.map(x => sevChip(x[0], x[1] + ' ' + SEVN[x[0]])).join(' ') + (CM.some(c => c.outdated) ? '<span class="chip rnd-chip">' + CM.filter(c => c.outdated).length + ' outdated</span>' : '') + (S.own.length ? '<span class="chip you-chip">' + S.own.length + ' yours</span>' : '') +
-    (THREADS.length ? '<span class="chip th-chip">' + THREADS.length + ' existing threads</span>' : '') +
-    '<span class="mute">' + n + ' to send; Claude drafts: ' + ['approved', 'draft', 'dismissed'].map(s => countOf(s) + ' ' + (s === 'draft' ? 'undecided' : s)).join(', ') + '.</span></div>' +
-    '<p class="ro">Select line numbers (click, drag, or click then shift-click) to add your own comment. Use Comment on file in a file header for the whole file.</p>' +
-    '<ol class="alld">' + BYSEV.map(c => '<li class="st-' + stateOf(c) + '">' + sevChip(c.sev) +
-      btn(c.outdated ? 'jump' : 'gocm', c.outdated ? c.fid : c.key, 'lnk', (c.reply_to == null ? '' : 'Reply ') + '#' + c.n + ' <code class="ref">' + esc(base(byId[c.fid].path)) + ':' + c.line + '</code> ' + esc(c.title), 'all-' + c.key) +
-      '<span class="stc ' + stateOf(c) + '">' + STN[stateOf(c)] + '</span></li>').join('') + ownRows + '</ol>' +
-    '<label class="rbody"><span>' + (LOCAL ? 'Note for Claude (optional)' : 'Review summary, posted as the review body (optional)') + '</span><textarea class="draft rb" data-edit="__review" rows="3"' + (done ? ' readonly' : '') + '>' + esc(S.review) + '</textarea></label>' +
-    '<div class="verdict" role="radiogroup" aria-label="Review verdict">' + EVENTS.map(([v, l]) => btn('event', v, 'vd' + (S.event === v ? ' on' : ''), l, 'ev-' + v, 'role="radio" aria-checked="' + (S.event === v) + '"' + (done ? ' disabled' : ''))).join('') +
-    (LOCAL && S.event === 'APPROVE' ? btn('ready', '', 'viewed rdy' + (S.ready ? ' on' : ''), (S.ready ? '&#9745;' : '&#9744;') + ' Open the PR as ready for review', 'ready', 'aria-pressed="' + S.ready + '"' + (done ? ' disabled' : '')) : '') + '</div>' +
-    (LOCAL ? '<p class="ro">' + consequence() + '</p>' : '') +
-    '<div class="acts">' + (LIVE ? btn('submit', '', 'btn pri', S.busy === 'review' ? 'Sending...' : (LOCAL ? 'Send to Claude' : 'Submit review') + ' with ' + n + ' comment' + (n === 1 ? '' : 's'), 'submit', canSubmit ? '' : 'disabled') : '') +
-    btn('copyall', '', 'btn sm' + (S.copied === 'all' ? ' done' : ''), S.copied === 'all' ? 'Copied' : 'Copy approved as text', 'copyall') +
-    (S.reviewUrl ? '<span class="pok">' + (/^https/.test(S.reviewUrl) ? '<a href="' + esc(S.reviewUrl) + '" target="_blank" rel="noopener">Review posted, open on GitHub</a>' : LOCAL ? 'Sent to Claude. This page has stopped; Claude takes it from here.' : 'Review posted (' + esc(S.reviewUrl) + ')') + '</span>'
-      : S.reviewErr ? '<span class="perr">Failed: ' + esc(S.reviewErr) + '</span>'
-      : '<span class="ro">' + (LIVE ? (D.post.dry ? 'Dry run: nothing reaches GitHub. ' : '') + (LOCAL ? 'Only approved comments are sent.' : 'Only approved comments are posted, in one review.') : 'Static page: copy the drafts, or open it through serve.py to send them.') + '</span>') +
-    (S.reviewWarn ? '<span class="perr">' + esc(S.reviewWarn) + '</span>' : '') + '</div></section>';
+/* one draft or comment on the send page: Claude's (c) or yours (o) */
+function sendRow(x, mine) {
+  const st = mine ? ownState(x) : stateOf(x), body = mine ? x.body : txt(x), ref = mine ? ownRef(x) : x.ref, short = base(ref), done = !!S.reviewUrl;
+  const acts = done || st === 'posted' ? (S.posted[x.key] ? postedLink(S.posted[x.key]) : '') : st === 'outdated' ? '' : mine
+    ? (st === 'approved' ? btn('ownunapprove', x.key, 'txt', 'Remove', 's-oappr-' + x.key) : btn('ownapprove', x.key, 'btn pri', 'Add to review', 's-oappr-' + x.key) + btn('owndel', x.key, 'btn', 'Delete', 's-odel-' + x.key))
+    : st === 'draft' ? btn('approve', x.key, 'btn pri', 'Add to review', 's-appr-' + x.key) + btn('dismiss', x.key, 'btn', 'Skip', 's-dis-' + x.key)
+    : btn(st === 'approved' ? 'unapprove' : 'restore', x.key, 'txt', st === 'approved' ? 'Remove' : 'Restore', 's-appr-' + x.key);
+  return '<li class="card sr-row st-' + st + '"><div class="sb"><h3>' + (mine ? 'Your ' + (x.kind === 'reply' ? 'reply' : x.kind === 'file' ? 'comment on the whole file' : 'comment') : esc(x.title)) + '</h3><p>' + (mine ? '' : sevChip(x.sev) + ' ' + replyChip(x)) +
+    btn(st === 'outdated' ? 'jump' : 'gocm', st === 'outdated' ? x.fid : x.key, 'ref lnk', esc(short), 'all-' + x.key, 'title="' + esc(ref) + '"') + '</p>' +
+    (st === 'dismissed' ? '' : '<div class="md">' + (body.trim() ? md(body) : '<p class="mute">Empty, so it is not sent.</p>') + '</div>') + '</div><div class="acts">' + acts + '</div></li>';
 }
-
-function mapView() {
-  return '<section class="panel" id="sec-map" aria-label="Dependency map"><h2>Dependency map</h2><div class="map"><svg class="edges" aria-hidden="true"></svg><div class="cols" style="--n:' + GROUPS.length + '">' +
-    GROUPS.map(g => '<div class="col"><h3>' + esc(g.name) + '</h3>' + FILES.filter(x => x.group === g.id).map(x =>
-      btn('mapsel', x.id, 'node' + (x.id === S.cur ? ' sel' : '') + (S.viewed.has(x.id) ? ' done' : ''),
-        '<span class="row"><span class="nm">' + esc(base(x.path)) + '</span><span class="ord"><span>' + (idxOf(x.id) + 1) + '</span></span></span><span class="row">' + stat(x) + '</span>', 'node-' + x.id, 'data-node="' + x.id + '"')).join('') + '</div>').join('') +
-    '</div><p class="hint">Click a file to highlight what it builds on and what builds on it. Arrows point from a file to the files that build on it. Numbers give the review order; a check marks a viewed file.</p></div></section>';
+function sendView() {
+  const n = totalPending(), done = !!S.reviewUrl, und = countOf('draft'), nr = Object.keys(S.res).filter(k => S.res[k]).length;
+  const canSubmit = LIVE && !done && S.busy !== 'review' && (n || S.event === 'APPROVE' || S.review.trim());
+  const pick = (cs, os) => BYSEV.filter(c => cs.includes(stateOf(c))).map(c => sendRow(c)).concat(S.own.filter(o => os.includes(ownState(o))).map(o => sendRow(o, true)));
+  const buckets = [['Still to decide', pick(['draft'], ['draft'])], [LOCAL ? 'Going to Claude' : 'In your review', pick(['approved'], ['approved'])], [STN.posted, pick(['posted'], ['posted'])], ['Skipped', pick(['dismissed'], [])], ['Outdated, not sent', pick(['outdated'], ['outdated'])]];
+  const verb = LOCAL ? {QUESTIONS: 'Ask Claude', FIX: 'Send fixes to Claude', APPROVE: 'Approve changes'} : {COMMENT: 'Submit review', APPROVE: 'Approve', REQUEST_CHANGES: 'Request changes'};
+  const hint = LOCAL ? {QUESTIONS: 'Claude answers in the next round and changes no code', FIX: 'Claude applies your comments and opens the next round', APPROVE: 'Claude commits, pushes and opens a ' + (S.ready ? 'ready-for-review' : 'draft') + ' PR'} : {COMMENT: 'No approval either way', APPROVE: 'Ready to merge', REQUEST_CHANGES: 'Needs work first'};
+  return '<main class="page send" id="sec-review"><section class="out"><div><h1>' + (done ? (LOCAL ? 'Sent to Claude' : D.post && D.post.dry ? 'Dry run complete' : 'Review posted') : n ? plural(n, 'comment') + ' ready to send' : 'No comments to send yet') + '</h1><p class="mute">' +
+    (done ? '' : und ? plural(und, 'draft') + ' still undecided. Undecided drafts are not sent.' : CM.length ? 'Every draft is decided.' : 'Select line numbers in the diff to write your own.') + (nr && !done ? ' ' + plural(nr, 'thread') + ' will be resolved.' : '') + '</p></div>' +
+    buckets.filter(b => b[1].length).map(b => '<div class="bk"><h2>' + b[0] + '</h2><ol>' + b[1].join('') + '</ol></div>').join('') + '</section>' +
+    '<section class="card verdictp" aria-label="Verdict"><label class="rbody"><span>' + (LOCAL ? 'Note for Claude (optional)' : 'Review summary (optional)') + '</span><textarea class="draft rb" data-edit="__review" rows="5"' + (done ? ' readonly' : '') + '>' + esc(S.review) + '</textarea></label>' +
+    '<div class="verdict" role="radiogroup" aria-label="Your verdict"><h2>Your verdict</h2>' + EVENTS.map(([v, l]) => btn('event', v, 'vd' + (S.event === v ? ' on' : ''), '<i class="rd" aria-hidden="true"></i><span><b>' + l + '</b><span class="mute">' + hint[v] + '</span></span>', 'ev-' + v, 'role="radio" aria-checked="' + (S.event === v) + '"' + (done ? ' disabled' : ''))).join('') +
+    (LOCAL && S.event === 'APPROVE' ? btn('ready', '', 'tog' + (S.ready ? ' on' : ''), '<i class="bx" aria-hidden="true"></i>Open the PR as ready for review', 'ready', 'aria-pressed="' + S.ready + '"' + (done ? ' disabled' : '')) : '') + '</div>' +
+    '<div class="sendacts">' + (LIVE ? btn('submit', '', 'btn pri big', S.busy === 'review' ? 'Sending...' : done ? 'Sent' : verb[S.event] + (n ? ' with ' + plural(n, 'comment') : ''), 'submit', canSubmit ? '' : 'disabled') : '') +
+    (S.reviewUrl ? '<p class="pok">' + (/^https/.test(S.reviewUrl) ? '<a href="' + esc(S.reviewUrl) + '" target="_blank" rel="noopener">Review posted, open on GitHub</a>' : LOCAL ? 'Sent to Claude. This page has stopped; Claude takes it from here.' : 'Review posted (' + esc(S.reviewUrl) + ')') + '</p>'
+      : S.reviewErr ? '<p class="perr">Failed: ' + esc(S.reviewErr) + '</p>'
+      : '<p class="ro">' + (LIVE ? (D.post.dry ? 'Dry run: nothing reaches GitHub. ' : '') + (LOCAL ? 'Only the comments in your review are sent.' : 'Only the comments in your review are posted, in one review.') : 'Static page: copy the comments, or open it through serve.py to send them.') + '</p>') +
+    (S.reviewWarn ? '<p class="perr">' + esc(S.reviewWarn) + '</p>' : '') +
+    btn('copyall', '', 'txt', S.copied === 'all' ? 'Copied' : 'Copy review as text', 'copyall') + '</div></section></main>';
 }
 
 function note(f) {
-  const deps = f.deps.length ? f.deps.map(x => btn('jump', x, '', esc(base(byId[x].path)), 'dep-' + f.id + '-' + x)).join('') : '<span class="mute">nothing in this change</span>';
-  return '<div class="note"><p class="lead">' + esc(f.what) + '</p><p class="why">' + esc(f.why) + '</p>' +
-    '<div class="bl"><b>Builds on</b>' + deps + '</div>' +
+  const deps = (f.deps || []).map(x => btn('jump', x, 'txt sm mono', esc(base(byId[x].path)), 'dep-' + f.id + '-' + x)).join('');
+  return '<div class="note"><p class="lead">' + inline(f.what) + '</p><p class="why">' + inline(f.why) + '</p>' +
     ((f.added || []).length ? '<ul class="ad">' + list(f.added) + '</ul>' : '') +
     ((f.lost || []).length ? '<ul class="lo">' + list(f.lost.map(x => 'lost versus ' + BASE + ': ' + x)) + '</ul>' : '') +
-    ((f.checks || []).length ? '<ul class="ck">' + list(f.checks) + '</ul>' : '') + '</div>';
+    ((f.checks || []).length ? '<ul class="ck" aria-label="Checked by Claude">' + list(f.checks) + '</ul>' : '') +
+    (deps ? '<p class="bl">Builds on ' + deps + '</p>' : '') + (S.reviewUrl ? '' : '<p class="ro">Select line numbers (click, drag, or click then shift-click) to write your own comment.</p>') + '</div>';
 }
 
-/* the editable body shared by every draft: Write / Preview tabs, copy in the corner */
+/* the body shared by every draft: rendered text, or a text box while you edit it. New comments of yours open in the text box. */
 function editor(key, editKey, text, locked, label) {
-  const prev = S.pv[key];
-  return '<div class="tabs">' + btn('pv', key + ':0', 'tab' + (prev ? '' : ' on'), 'Write', 'pvw-' + key) + btn('pv', key + ':1', 'tab' + (prev ? ' on' : ''), 'Preview', 'pvp-' + key) + '</div>' +
-    '<div class="taw">' + (prev ? '<div class="draft prevw md">' + (text.trim() ? md(text) : '<p class="mute">Nothing to preview</p>') + '</div>'
-      : '<textarea class="draft" data-edit="' + editKey + '" rows="' + rowsFor(text) + '" aria-label="' + esc(label) + ', editable"' + (locked ? ' readonly' : '') + '>' + esc(text) + '</textarea>') +
-    '</div>';
+  if (S.ed[key] && !locked) return '<textarea class="draft" data-edit="' + editKey + '" rows="' + rowsFor(text) + '" aria-label="' + esc(label) + ', Markdown">' + esc(text) + '</textarea>';
+  return '<div class="md cbody">' + (text.trim() ? md(text) : '<p class="mute">Empty, so it is not sent.</p>') + '</div>';
 }
+const editBtn = (key, cls) => btn('edit', key, cls || 'txt', S.ed[key] ? 'Done' : 'Edit', 'edit-' + key);
 const postedLink = u => '<span class="pok">' + (/^https/.test(u) ? '<a href="' + esc(u) + '" target="_blank" rel="noopener">Posted, open on GitHub</a>' : (LOCAL ? 'Sent to Claude' : 'Posted (' + esc(u) + ')')) + '</span>';
 
 const chev = (key, label) => btn('cmc', key, 'chev', S.cmc[key] ? '&#9656;' : '&#9662;', 'cmc-' + key, 'aria-label="' + (S.cmc[key] ? 'Expand ' : 'Compress ') + label + '" aria-expanded="' + !S.cmc[key] + '"');
 function cmBox(c) {
-  const st = stateOf(c), posted = S.posted[c.key], fl = S.flash === 'cm-' + c.key ? ' flash' : '';
-  const head = '<b>#' + c.n + '</b>' + sevChip(c.sev) + replyChip(c) + '<span class="ct">' + esc(c.title) + '</span><span class="stc ' + st + '">' + STN[st] + '</span>';
-  if (st === 'dismissed')
-    return '<div class="cm min ' + c.sev + fl + '" id="cm-' + c.key + '" role="group" aria-label="Dismissed draft ' + c.n + ' on ' + esc(c.ref) + '"><div class="ch">' + head + btn('restore', c.key, 'btn sm', 'Restore', 'restore-' + c.key) + cardNav(c.key) + '</div></div>';
+  const st = stateOf(c), posted = S.posted[c.key], fl = S.flash === 'cm-' + c.key ? ' flash' : '', done = !!S.reviewUrl;
   return '<div class="cm ' + c.sev + ' ' + st + fl + (S.cmc[c.key] ? ' cmc' : '') + '" id="cm-' + c.key + '" role="group" aria-label="Draft comment ' + c.n + ' on ' + esc(c.ref) + '">' +
-    '<div class="ch">' + chev(c.key, 'draft comment') + head + cardNav(c.key) + '</div>' + editor(c.key, c.key, txt(c), !!posted, 'Draft comment ' + c.n) +
-    '<div class="acts">' + (st === 'posted' ? postedLink(posted)
-      : (st === 'approved' ? btn('unapprove', c.key, 'btn sm', 'Unapprove', 'appr-' + c.key) : btn('approve', c.key, 'btn sm pri', 'Approve', 'appr-' + c.key)) +
-        btn('dismiss', c.key, 'btn sm', 'Dismiss', 'dis-' + c.key) +
-        '<span class="ro">' + (st === 'approved' ? 'Will be sent with the review. You can still edit it.' : 'Not sent unless you approve it.') + '</span>') + '</div></div>';
+    '<div class="ch">' + sevChip(c.sev) + replyChip(c) + '<span>Drafted by Claude</span>' + (st === 'draft' ? '' : '<span class="stc ' + st + '">' + STN[st] + '</span>') + '<span class="chr">' + cardNav(c.key) + chev(c.key, 'draft comment') + '</span></div>' +
+    '<h3 class="ct">' + esc(c.title) + '</h3>' + editor(c.key, c.key, txt(c), !!posted || done, 'Draft comment ' + c.n) +
+    '<div class="acts">' + (posted ? postedLink(posted) : done ? ''
+      : (st === 'draft' ? btn('approve', c.key, 'btn pri', 'Add to review', 'appr-' + c.key) + btn('dismiss', c.key, 'btn', 'Skip', 'dis-' + c.key)
+        : btn(st === 'approved' ? 'unapprove' : 'restore', c.key, 'btn', st === 'approved' ? 'Remove from review' : 'Restore draft', 'appr-' + c.key)) + editBtn(c.key)) + '</div></div>';
 }
 
 function ownBox(o) {
-  const st = ownState(o), posted = S.posted[o.key], fl = S.flash === 'cm-' + o.key ? ' flash' : '';
+  const st = ownState(o), posted = S.posted[o.key], fl = S.flash === 'cm-' + o.key ? ' flash' : '', done = !!S.reviewUrl;
   return '<div class="cm own ' + st + fl + (S.cmc[o.key] ? ' cmc' : '') + '" id="cm-' + o.key + '" role="group" aria-label="Your comment, ' + esc(ownLabel(o)) + '">' +
-    '<div class="ch">' + chev(o.key, 'your comment') + '<span class="chip you-chip">You</span><span class="ct">' + esc(ownLabel(o)) + '</span><span class="stc ' + st + '">' + STN[st] + '</span>' + cardNav(o.key) + '</div>' +
-    editor(o.key, 'own:' + o.key, o.body, !!posted, 'Your comment') +
-    '<div class="acts">' + (st === 'posted' ? postedLink(posted)
-      : (st === 'approved' ? btn('ownunapprove', o.key, 'btn sm', 'Unapprove', 'oappr-' + o.key) : btn('ownapprove', o.key, 'btn sm pri', 'Approve', 'oappr-' + o.key)) +
-        btn('owndel', o.key, 'btn sm', 'Delete', 'odel-' + o.key) +
-        '<span class="ro">' + (st === 'approved' ? 'Will be sent with the review.' : 'Not sent unless you approve it.') + '</span>') + '</div></div>';
+    '<div class="ch"><b>You</b><span>' + esc(ownLabel(o)) + '</span><span class="stc ' + st + '">' + (st === 'draft' ? 'Not in review' : STN[st]) + '</span><span class="chr">' + cardNav(o.key) + chev(o.key, 'your comment') + '</span></div>' +
+    editor(o.key, 'own:' + o.key, o.body, !!posted || done, 'Your comment') +
+    '<div class="acts">' + (posted ? postedLink(posted) : done ? ''
+      : editBtn(o.key, S.ed[o.key] ? 'btn pri' : 'btn') + (st === 'approved' ? btn('ownunapprove', o.key, 'txt', 'Keep out of review', 'oappr-' + o.key) : btn('ownapprove', o.key, 'txt', 'Add to review', 'oappr-' + o.key)) +
+        btn('owndel', o.key, 'txt', 'Delete', 'odel-' + o.key)) + '</div></div>';
 }
 
 function thBox(t, loose) {
   const who = [...new Set(t.comments.map(c => c.author))].join(', '), open = S.thOpen[t.id], long = t.comments.reduce((n, c) => n + c.body.length, 0) > 700;
   const replies = S.own.filter(o => o.kind === 'reply' && String(o.thread) === String(t.id)), resolved = t.resolved || S.res[t.id], canRes = t.mine && t.node && !t.resolved && D.post && D.post.repo && !LOCAL && !S.reviewUrl;
   const agrees = CM.filter(c => !c.outdated && threadOf(c) === t);
-  return '<div class="th' + (S.cmc['th-' + t.id] ? ' cmc' : '') + '" id="th-' + esc(t.id) + '" role="group" aria-label="Existing thread by ' + esc(who) + '"><div class="thh">' + chev('th-' + t.id, 'thread') + '<span class="thk">' + (LOCAL ? 'Earlier round' : 'Existing thread') + '</span><span>' + t.comments.length + ' comment' + (t.comments.length === 1 ? '' : 's') + ' by ' + esc(who) + '</span>' +
-    (loose ? '<span class="chip">' + (t.line == null ? 'outdated, was line ' + esc(t.original_line) : 'line ' + esc(t.line) + ', outside the diff') + '</span>' : '') +
-    (t.url ? '<a href="' + esc(t.url) + '" target="_blank" rel="noopener">open on GitHub</a>' : '') + (resolved ? '<span class="chip res-chip">' + (S.reviewUrl && S.res[t.id] ? 'Resolved' : t.resolved ? 'Resolved' : 'Will resolve on submit') + '</span>' : '') + '</div>' +
-    '<div class="thl' + (long && !open ? ' clamp' : '') + '">' + t.comments.map(c => '<div class="thc"><div class="tha"><b>' + esc(c.author) + '</b> <span class="mute">' + esc(c.at || '') + '</span></div><div class="thb md">' + md(c.body) + '</div></div>').join('') + '</div>' +
-    (long ? btn('thopen', t.id, 'lnk thmore', open ? 'Show less' : 'Show the whole thread', 'tho-' + t.id) : '') +
+  const say = !resolved ? '' : t.resolved || S.reviewUrl ? 'Resolved' : 'Will resolve on submit';
+  return '<div class="th' + (S.cmc['th-' + t.id] ? ' cmc' : '') + '" id="th-' + esc(t.id) + '" role="group" aria-label="Existing thread by ' + esc(who) + '"><div class="thh"><span>' + (LOCAL ? 'Earlier round' : 'Existing thread') + ', ' + plural(t.comments.length, 'comment') + '</span>' +
+    (loose ? '<span class="chip">' + (t.line == null ? 'outdated, was line ' + esc(t.original_line) : 'line ' + esc(t.line) + ', outside the diff') + '</span>' : '') + (say ? '<span class="chip res-chip">' + say + '</span>' : '') +
+    '<span class="chr">' + (t.url ? '<a href="' + esc(t.url) + '" target="_blank" rel="noopener">Open on GitHub</a>' : '') + chev('th-' + t.id, 'thread') + '</span></div>' +
+    '<div class="thl' + (long && !open ? ' clamp' : '') + '">' + t.comments.map(c => '<div class="thc"><span class="av" aria-hidden="true">' + esc(String(c.author || '?').slice(0, 1).toUpperCase()) + '</span><div><div class="tha"><b>' + esc(c.author) + '</b> <span class="mute">' + esc(c.at || '') + '</span></div><div class="thb md">' + md(c.body) + '</div></div></div>').join('') + '</div>' +
+    (long ? btn('thopen', t.id, 'txt', open ? 'Show less' : 'Show the whole thread', 'tho-' + t.id) : '') +
     agrees.map(cmBox).join('') + replies.map(ownBox).join('') +
-    (t.id != null && !S.reviewUrl && (!replies.length || canRes) ? '<div class="acts">' + (replies.length ? '' : btn('reply', t.id, 'btn sm', 'Reply', 'rep-' + t.id)) + (canRes ? btn('resolve', t.id, 'btn sm', S.res[t.id] ? 'Undo resolve' : 'Resolve', 'res-' + t.id) : '') + '</div>' : '') + '</div>';
+    (t.id != null && !S.reviewUrl && (!replies.length || canRes) ? '<div class="acts">' + (replies.length ? '' : btn('reply', t.id, 'btn', 'Reply', 'rep-' + t.id)) + (canRes ? btn('resolve', t.id, 'btn', S.res[t.id] ? 'Undo resolve' : 'Resolve', 'res-' + t.id) : '') + '</div>' : '') + '</div>';
 }
 
 /* ---------- diff with expandable context ---------- */
@@ -571,6 +637,7 @@ function ctxRow(f, n, off) {
   const code = (S.ft[f.id].lines[n - 1] || '');
   return '<div class="dr ctx"><span class="ln" aria-hidden="true">' + (n + off) + '</span><span class="ln" aria-hidden="true">' + n + '</span><span class="sg" aria-hidden="true"></span><span class="cd">' + hl(code, langOf(f.path), {}) + '</span></div>';
 }
+const unchanged = (a, b) => a === b ? 'Line ' + a + ' is unchanged' : 'Lines ' + a + '-' + b + ' are unchanged';
 function gapView(f, g, G) {
   if (!LIVE || isNewOrGone(f) || S.onlyRound || G.b < G.a) return '';
   const e = (S.exp[f.id] || {})[g] || {top: 0, bot: 0}, size = G.b - G.a + 1, H = (f.diff || []).length;
@@ -578,17 +645,20 @@ function gapView(f, g, G) {
   if (e.top + e.bot >= size) { for (let n = G.a; n <= G.b; n++) rows += ctxRow(f, n, G.off); return rows; }
   for (let n = G.a; n < G.a + e.top; n++) rows += ctxRow(f, n, G.off);
   const left = isFinite(size) ? size - e.top - e.bot : null, id = f.id + '|' + g;
-  const bar = '<div class="gap">' + (g > 0 ? btn('expand', id + '|top', 'gb', '&#8595; 20 lines', 'gt-' + id) : '') + (g < H ? btn('expand', id + '|bot', 'gb', '&#8593; 20 lines', 'gu-' + id) : '') +
-    btn('expand', id + '|all', 'gb', left == null ? 'Rest of the file' : 'All ' + left + ' hidden lines', 'ga-' + id) + (S.err['file-' + f.id] ? '<span class="perr">' + esc(S.err['file-' + f.id]) + '</span>' : '') + '</div>';
+  const from = G.a + e.top, to = isFinite(G.b) ? G.b - e.bot : null, more = left == null || left > 20;
+  const bar = '<div class="gap">' + (more && g < H ? btn('expand', id + '|bot', 'txt sm', '<i aria-hidden="true">&#8593;</i> Show 20 above', 'gu-' + id, 'aria-label="Show 20 unchanged lines above line ' + (to + 1) + '"') : '') +
+    (more && g > 0 ? btn('expand', id + '|top', 'txt sm', '<i aria-hidden="true">&#8595;</i> Show 20 below', 'gt-' + id, 'aria-label="Show 20 unchanged lines below line ' + (from - 1) + '"') : '') +
+    btn('expand', id + '|all', 'txt sm', left == null ? 'Show the rest of the file' : 'Show ' + (left > 1 ? 'all ' + left : 'the hidden line'), 'ga-' + id) + (left == null ? '' : '<span class="mute">' + unchanged(from, to) + '</span>') +
+    (S.err['file-' + f.id] ? '<span class="perr">' + esc(S.err['file-' + f.id]) + '</span>' : '') + '</div>';
   let tail = '';
   if (isFinite(G.b)) for (let n = G.b - e.bot + 1; n <= G.b; n++) tail += ctxRow(f, n, G.off);
   return rows + bar + tail;
 }
 
-const outBox = c => '<div class="cm min ' + c.sev + '" id="cm-' + c.key + '" role="group" aria-label="Outdated draft ' + c.n + '"><div class="ch"><b>#' + c.n + '</b>' + sevChip(c.sev) + '<span class="ct">' + esc(c.title) + '</span><span class="stc outdated">Outdated</span></div>' +
+const outBox = c => '<div class="cm min ' + c.sev + '" id="cm-' + c.key + '" role="group" aria-label="Outdated draft ' + c.n + '"><div class="ch">' + sevChip(c.sev) + '<span>Drafted by Claude</span><span class="stc outdated">Outdated</span></div><h3 class="ct">' + esc(c.title) + '</h3>' +
   '<p class="ro">Was on line ' + c.was + '. Its text and your edits are kept.</p><div class="md">' + md(txt(c)) + '</div></div>';
-const outOwn = o => '<div class="cm own min" id="cm-' + o.key + '" role="group" aria-label="Your outdated comment"><div class="ch"><span class="chip you-chip">You</span><span class="ct">' + esc(ownLabel(o)) + '</span><span class="stc outdated">Outdated</span></div>' +
-  '<p class="ro">Your text is kept.</p><div class="md">' + md(o.body || '(empty)') + '</div>' + (S.reviewUrl ? '' : btn('owndel', o.key, 'btn sm', 'Delete', 'odel-' + o.key)) + '</div>';
+const outOwn = o => '<div class="cm own min" id="cm-' + o.key + '" role="group" aria-label="Your outdated comment"><div class="ch"><b>You</b><span>' + esc(ownLabel(o)) + '</span><span class="stc outdated">Outdated</span></div>' +
+  '<p class="ro">Your text is kept.</p><div class="md">' + md(o.body || '(empty)') + '</div>' + (S.reviewUrl ? '' : btn('owndel', o.key, 'btn', 'Delete', 'odel-' + o.key)) + '</div>';
 
 function hlRow(code, t, L, so, sn) {
   if (t === '-') return hl(code, L, so);
@@ -605,7 +675,8 @@ function diffView(f) {
   let body = '';
   H.forEach((h, hi) => {
     if (S.onlyRound && !h.rows.some(r => r[4])) return;
-    body += gapView(f, hi, G[hi]) + '<div class="hh">' + esc(h.h) + '</div>';
+    const gap = gapView(f, hi, G[hi]), hid = G[hi].b >= G[hi].a;  // without a server the hidden lines cannot be shown, only named
+    body += gap || (hid && !isNewOrGone(f) ? '<div class="hh">' + unchanged(G[hi].a, G[hi].b) + '</div>' : '');
     const L = langOf(f.path), so = {}, sn = {};  // open block comment / string on the old and new side
     h.rows.forEach((r, i) => {
       const [t, code, o, n, fresh] = r, here = n === '' || t === '-' ? [] : cms.filter(c => c.line === n && !threadOf(c));
@@ -615,7 +686,7 @@ function diffView(f) {
       body += '<div class="dr' + (t === '+' ? ' add' : t === '-' ? ' del' : '') + (fresh ? ' rnd' : '') + (here.length ? ' has' : '') + (th.length ? ' hasth' : '') + (picked(hi, i) ? ' mine' : '') +
         (n !== '' && S.flash === 'L-' + f.id + '-' + n ? ' flash' : '') + '" data-r="' + f.id + '|' + hi + '|' + i + '"' + (n !== '' ? ' id="L-' + f.id + '-' + n + '"' : '') + '>' +
         '<span class="ln" title="Select to comment" aria-hidden="true">' + o + '</span><span class="ln" title="Select to comment" aria-hidden="true">' + n + '</span><span class="sg" aria-hidden="true">' + (t === ' ' ? '' : t) + '</span><span class="cd">' + hlRow(code, t, L, so, sn) + '</span></div>' +
-        th.map(x => thBox(x)).join('') + here.map(cmBox).join('') + mine.map(ownBox).join('');
+        (th.length || here.length || mine.length ? '<div class="talk">' + th.map(x => thBox(x)).join('') + here.map(cmBox).join('') + mine.map(ownBox).join('') + '</div>' : '');
     });
   });
   if (H.length && !S.onlyRound) body += gapView(f, H.length, G[H.length]);
@@ -623,29 +694,33 @@ function diffView(f) {
   return (files.length ? '<div class="fcm">' + files.map(ownBox).join('') + '</div>' : '') +
     (loose.length ? '<div class="loose"><p class="ro">' + loose.length + ' ' + (LOCAL ? 'earlier comment' : 'existing thread') + (loose.length === 1 ? '' : 's') + ' on this file not on a line shown below</p>' + loose.map(x => thBox(x, true)).join('') + '</div>' : '') +
     (lost.length + lostOwn.length ? '<div class="loose"><p class="ro">' + (lost.length + lostOwn.length) + ' outdated: the line ' + (lost.length + lostOwn.length === 1 ? 'it was' : 'they were') + ' about changed or is gone. Kept here, not posted.</p>' + lost.map(outBox).join('') + lostOwn.map(outOwn).join('') + '</div>' : '') +
-    '<div class="diff" role="group" aria-label="Diff of ' + esc(f.path) + '"><div class="dgi">' + body + '</div></div>';
+    '<div class="diff" role="group" aria-label="Diff of ' + esc(f.path) + '">' + body + '</div>';
 }
 
+/* the file to open after this one: the next you have not viewed, then any you passed over */
+function fileAfter(f) {
+  const L = FILES.filter(x => !S.onlyRound || inRound(x)), i = L.indexOf(f);
+  return L.slice(i + 1).concat(L.slice(0, Math.max(i, 0))).find(x => !S.viewed.has(x.id));
+}
 function fileView(f) {
-  if (S.onlyRound && !inRound(f)) return '';
-  const col = S.collapsed.has(f.id), v = S.viewed.has(f.id);
-  return '<section class="file" id="file-' + f.id + '" aria-label="' + esc(f.path) + '"><div class="fhd">' +
-    btn('toggle', f.id, 'chev', col ? '&#9656;' : '&#9662;', 'tog-' + f.id, 'aria-expanded="' + !col + '" aria-label="' + (col ? 'Expand ' : 'Collapse ') + esc(f.path) + '"') +
-    '<span class="ord"><span>' + (idxOf(f.id) + 1) + '</span></span><span class="path">' + esc(f.path) + '</span>' + stat(f) +
-    (f.generated ? '<span class="chip">generated</span>' : '') + goneBadge(f) + roundBadge(f) + sevBadges(f.id) + ownBadge(f.id) + (thOf(f).length ? '<span class="chip th-chip">' + thOf(f).length + ' existing thread' + (thOf(f).length === 1 ? '' : 's') + '</span>' : '') +
-    (S.reviewUrl ? '' : btn('ownfile', f.id, 'btn sm', 'Comment on file', 'of-' + f.id)) +
-    btn('viewed', f.id, 'viewed' + (v ? ' on' : ''), (v ? '&#9745;' : '&#9744;') + ' Viewed', 'viewed-' + f.id, 'aria-pressed="' + v + '"') + '</div>' +
-    (col ? (f.generated && !v ? '<p class="gen">Generated file, collapsed. Expand to read it.</p>' : '') : note(f) + diffView(f)) + '</section>';
+  const col = S.collapsed.has(f.id), v = S.viewed.has(f.id), after = fileAfter(f);
+  return '<section class="file" id="file-' + f.id + '" aria-label="' + esc(f.path) + '"><div class="fhd"><h1 class="path">' + esc(f.path) + ' ' + stat(f) + '</h1>' +
+    (f.generated ? '<span class="chip">generated</span>' : '') + goneBadge(f) + roundBadge(f) + (S.reviewUrl ? '' : btn('ownfile', f.id, 'txt', 'Comment on file', 'of-' + f.id)) +
+    btn('viewed', f.id, 'tog' + (v ? ' on' : ''), '<i class="bx" aria-hidden="true"></i>Viewed', 'viewed-' + f.id, 'aria-pressed="' + v + '"') + nextButton() + '</div>' + note(f) +
+    (col ? '<div class="gen"><p>Generated file, hidden by default.</p>' + btn('toggle', f.id, 'btn', 'Show the diff', 'tog-' + f.id) + '</div>' : diffView(f)) +
+    '<div class="fend">' + (after ? btn('viewnext', f.id, 'btn', 'Mark viewed and open ' + esc(base(after.path)), 'viewnext') : btn('viewnext', f.id, 'btn', 'Mark viewed and choose your verdict', 'viewnext')) + '</div></section>';
 }
 
 function orphanView() {
   if (!ORPHANS.length) return '';
-  return '<section class="panel" id="sec-orphans" aria-label="Comments on files no longer changed"><h2>' + (LOCAL ? 'Earlier comments on files no longer changed' : 'Threads on files outside this diff') + '</h2>' +
-    ORPHANS.map(t => '<p class="ro"><code class="ref">' + esc(t.path) + '</code></p>' + thBox(t, true)).join('') + '</section>';
+  return '<section id="sec-orphans" aria-label="Comments on files no longer changed"><h2>' + (LOCAL ? 'Earlier comments on files no longer changed' : 'Threads on files outside this diff') + '</h2>' +
+    ORPHANS.map(t => '<p class="ref">' + esc(t.path) + '</p>' + thBox(t, true)).join('') + '</section>';
 }
 
 function view() {
-  return '<div class="wrap">' + header() + '<div class="layout">' + sidebar() + '<div class="stack"><div id="livebar" aria-live="polite">' + liveBar() + '</div>' + focusView() + reviewBar() + orphanView() + mapView() + FILES.map(fileView).join('') + '</div></div></div>';
+  if (S.onlyRound && !inRound(byId[S.cur])) S.cur = (FILES.find(inRound) || START).id;
+  return header() + '<div id="livebar" aria-live="polite">' + (barShown = liveBar()) + '</div>' +
+    (S.stage === 'brief' ? briefView() : S.stage === 'send' ? sendView() : '<main class="work">' + sidebar() + fileView(byId[S.cur]) + '</main>');
 }
 
 /* ---------- actions ---------- */
@@ -656,7 +731,7 @@ function copyText(s) {
 const reviewText = () => S.review + '\n\n' + pending().map(c => '#' + c.n + ' [' + SEVN[c.sev] + '] ' + c.ref + (c.reply_to == null ? '' : ' (reply)') + ' - ' + c.title + '\n\n' + txt(c)).concat(
   ownPending().map(o => '[You] ' + ownRef(o) + ' - ' + ownLabel(o) + '\n\n' + o.body)).join('\n\n');
 const ownByKey = k => S.own.find(o => o.key === k);
-function addOwn(o) { o.key = 'u' + (++S.nid); o.body = ''; o.dec = 'approved'; S.own.push(o); S.focusKey = 'own:' + o.key; S.pv[o.key] = false; return o; }
+function addOwn(o) { o.key = 'u' + (++S.nid); o.body = ''; o.dec = 'approved'; S.own.push(o); S.focusKey = 'own:' + o.key; S.ed[o.key] = true; return o; }
 async function loadFile(fid) {
   const j = await call('file', {path: byId[fid].path});
   S.ft[fid] = {lines: j.lines};
@@ -670,33 +745,49 @@ let scrollTo = null, focusNext = '';
 function act(a, id) {
   if (a === 'jump') {
     const [fid, line, cm] = id.split(':');
-    S.cur = fid; S.collapsed.delete(fid); S.onlyRound = S.onlyRound && inRound(byId[fid]);
+    S.stage = 'review'; S.cur = fid; S.onlyRound = S.onlyRound && inRound(byId[fid]);
+    if (line) S.collapsed.delete(fid);
     if (line) { const c = cm && CM.find(x => x.fid === fid && x.line === +line); S.flash = c ? 'cm-' + c.key : 'L-' + fid + '-' + line; scrollTo = S.flash; }
     else scrollTo = 'file-' + fid;
     S.status = 'Showing ' + base(byId[fid].path) + (line ? ' line ' + line : '');
   }
   else if (a === 'jumpown' || a === 'gocm') gotoDraft(id);
   else if (a === 'nextcm' || a === 'prevcm') { if (id) S.navKey = id; stepDraft(a === 'nextcm' ? 1 : -1); if (id) focusNext = a + '-' + S.navKey; }
-  else if (a === 'mapsel') { S.cur = id; S.status = base(byId[id].path) + ' selected; its dependencies are highlighted'; }
-  else if (a === 'sec') { scrollTo = id; S.status = 'Showing ' + id.slice(4); }
-  else if (a === 'toggle') { S.collapsed.has(id) ? S.collapsed.delete(id) : S.collapsed.add(id); }
-  else if (a === 'viewed') {
-    if (S.viewed.has(id)) { S.viewed.delete(id); S.collapsed.delete(id); }
-    else { S.viewed.add(id); S.collapsed.add(id); S.status = base(byId[id].path) + ' viewed, ' + S.viewed.size + ' of ' + FILES.length; scrollTo = 'file-' + id; }
+  else if (a === 'nextopen') { const k = nextOpen(); if (k) gotoDraft(k); else { S.stage = 'send'; scrollTo = 'top'; } }
+  else if (a === 'stage') { S.stage = id; scrollTo = 'top'; S.status = STAGES.find(x => x[0] === id)[1]; }
+  else if (a === 'edit') { S.ed[id] = !S.ed[id]; if (S.ed[id]) S.focusKey = ownByKey(id) ? 'own:' + id : id; }
+  else if (a === 'ask') {  // opens your own comment on that line with the question filled in, to edit or delete like any other
+    const x = JUDGE[+id], f = byId[x.file]; let at = null;
+    if (!x.outdated) (f.diff || []).forEach((h, hi) => { const i = h.rows.findIndex(r => r[0] !== '-' && r[3] === x.line); if (i >= 0) at = [hi, i]; });
+    const o = addOwn(at ? {kind: 'line', fid: f.id, h: at[0], lo: at[1], hi: at[1], start: {side: 'RIGHT', line: x.line}, end: {side: 'RIGHT', line: x.line}} : {kind: 'file', fid: f.id});
+    o.ask = x.question; o.body = x.question; gotoDraft(o.key); S.status = 'Question added to your review. Edit it here.';
   }
-  else if (a === 'approve') { S.dec[id] = 'approved'; S.status = 'Approved'; }
+  else if (a === 'skimshow') { S.sk[id] = !S.sk[id]; }
+  else if (a === 'skimview') {
+    const g = SKIM[+id], done = g.files.every(f => S.viewed.has(f.id));
+    g.files.forEach(f => done ? S.viewed.delete(f.id) : S.viewed.add(f.id));
+    S.status = plural(g.files.length, 'file') + (done ? ' not viewed, ' : ' viewed, ') + S.viewed.size + ' of ' + FILES.length;
+  }
+  else if (a === 'descall') { S.descAll = !S.descAll; }
+  else if (a === 'toggle') { S.collapsed.has(id) ? S.collapsed.delete(id) : S.collapsed.add(id); }
+  else if (a === 'viewed') { S.viewed.has(id) ? S.viewed.delete(id) : S.viewed.add(id); S.status = base(byId[id].path) + (S.viewed.has(id) ? ' viewed, ' : ' not viewed, ') + S.viewed.size + ' of ' + FILES.length; }
+  else if (a === 'viewnext') {
+    S.viewed.add(id);
+    const n = fileAfter(byId[id]);
+    if (n) { S.cur = n.id; scrollTo = 'file-' + n.id; S.status = 'Showing ' + base(n.path); } else { S.stage = 'send'; scrollTo = 'top'; }
+  }
+  else if (a === 'approve') { S.dec[id] = 'approved'; S.ed[id] = false; S.navKey = id; S.status = 'Added to review'; }
   else if (a === 'unapprove' || a === 'restore') { delete S.dec[id]; S.status = a === 'restore' ? 'Restored as draft' : 'Back to draft'; }
-  else if (a === 'dismiss') { S.dec[id] = 'dismissed'; S.status = 'Dismissed'; }
+  else if (a === 'dismiss') { S.dec[id] = 'dismissed'; S.ed[id] = false; S.navKey = id; S.status = 'Skipped'; }
   else if (a === 'ownrange') {
     const [fid, h, x, y] = id.split('|'), hi = +h, lo = Math.min(+x, +y), up = Math.max(+x, +y), rows = byId[fid].diff[hi].rows;
     const o = addOwn({kind: 'line', fid, h: hi, lo, hi: up, start: sideOf(rows[lo]), end: sideOf(rows[up])});
     S.status = 'New comment on ' + base(byId[fid].path) + ', ' + ownLabel(o).toLowerCase();
   }
-  else if (a === 'ownfile') { S.collapsed.delete(id); addOwn({kind: 'file', fid: id}); S.status = 'New comment on the whole file'; }
+  else if (a === 'ownfile') { addOwn({kind: 'file', fid: id}); S.status = 'New comment on the whole file'; }
   else if (a === 'reply') { const t = THREADS.find(x => String(x.id) === String(id)), f = t && FILES.find(x => x.path === t.path); if (t) { addOwn({kind: 'reply', thread: t.id, fid: f ? f.id : '', path: t.path}); S.status = 'New reply'; } }
   else if (a === 'ownapprove' || a === 'ownunapprove') { const o = ownByKey(id); if (o) o.dec = a === 'ownapprove' ? 'approved' : 'draft'; }
   else if (a === 'owndel') { const o = ownByKey(id); if (o && (!o.body.trim() || confirm('Delete this comment?'))) { S.own = S.own.filter(x => x !== o); S.status = 'Comment deleted'; } }
-  else if (a === 'pv') { const [k, on] = id.split(':'); S.pv[k] = on === '1'; }
   else if (a === 'resolve') { S.res[id] = !S.res[id]; S.status = S.res[id] ? 'Thread will be resolved when you submit' : 'Resolve undone'; }
   else if (a === 'cmc') { S.cmc[id] = !S.cmc[id]; }
   else if (a === 'thopen') { S.thOpen[id] = !S.thOpen[id]; }
@@ -709,7 +800,7 @@ function act(a, id) {
   else if (a === 'dismissnote') { if (S.upd && S.upd.changed && !S.liveErr) S.dot = true; S.liveErr = ''; S.pillOpen = false; }
   else if (a === 'rjump') {
     S.refreshed = null; const c = CM.find(x => x.outdated), o = S.own.find(x => x.outdated), fid = c ? c.fid : o && o.fid;
-    if (fid) { S.cur = fid; S.collapsed.delete(fid); scrollTo = 'cm-' + (c ? c.key : o.key); } else scrollTo = 'sec-review';
+    if (fid) { S.cur = fid; S.collapsed.delete(fid); S.stage = 'review'; scrollTo = 'cm-' + (c ? c.key : o.key); } else { S.stage = 'send'; scrollTo = 'top'; }
   }
   else if (a === 'expand') {
     const [fid, g, dir] = id.split('|');
@@ -789,25 +880,20 @@ document.addEventListener('keydown', e => {
   if (e.key === 'n' || e.key === 'p') { e.preventDefault(); act(e.key === 'n' ? 'nextcm' : 'prevcm'); }
 });
 
-/* ---------- map edges ---------- */
-function drawEdges() {
-  const map = document.querySelector('#sec-map .map'); if (!map) return;
-  const svg = map.querySelector('.edges'), mr = map.getBoundingClientRect();
-  svg.setAttribute('viewBox', '0 0 ' + mr.width + ' ' + mr.height);
-  let h = '<defs>' + ['ah:var(--line2)', 'ahon:var(--accent)'].map(s => { const [i, c] = s.split(':'); return '<marker id="' + i + '" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="' + c + '"/></marker>'; }).join('') + '</defs>';
-  FILES.forEach(f => f.deps.forEach(d => {
-    const a = map.querySelector('[data-node="' + d + '"]'), b = map.querySelector('[data-node="' + f.id + '"]'); if (!a || !b) return;
-    const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect(); let p;
-    if (Math.abs(ra.left - rb.left) < 10) { const x = ra.left - mr.left + ra.width / 2; p = 'M' + x + ' ' + (ra.bottom - mr.top) + 'L' + x + ' ' + (rb.top - mr.top); }
-    else { const x1 = ra.right - mr.left, y1 = ra.top - mr.top + ra.height / 2, x2 = rb.left - mr.left, y2 = rb.top - mr.top + rb.height / 2, c = (x2 - x1) / 2; p = 'M' + x1 + ' ' + y1 + 'C' + (x1 + c) + ' ' + y1 + ' ' + (x2 - c) + ' ' + y2 + ' ' + x2 + ' ' + y2; }
-    const on = f.id === S.cur || d === S.cur;
-    h += '<path d="' + p + '" class="' + (on ? 'on' : '') + '" marker-end="url(#ah' + (on ? 'on' : '') + ')"/>';
-  }));
-  svg.innerHTML = h;
-}
-
 /* ---------- render ---------- */
 const root = document.getElementById('root');
+/* the stage and file live in the address, so reload and the browser's back button work */
+const place = () => '#' + S.stage + (S.stage === 'review' ? '/' + S.cur : '');
+function savePlace() {
+  if (typeof location === 'undefined' || location.hash === place()) return;
+  history[location.hash ? 'pushState' : 'replaceState'](null, '', place());
+}
+function fromPlace() {
+  const [st, id] = decodeURIComponent(location.hash.slice(1)).split('/');
+  if (STAGES.some(x => x[0] === st)) S.stage = st;
+  if (byId[id]) S.cur = id;
+}
+if (typeof location !== 'undefined') { fromPlace(); window.addEventListener('popstate', () => { fromPlace(); scrollTo = 'top'; render(); }); }
 function render() {
   const ae = document.activeElement, fk = focusNext || (ae && ae.dataset ? ae.dataset.fk : null), y = window.scrollY;
   focusNext = '';
@@ -816,11 +902,12 @@ function render() {
   if (!scrollTo) window.scrollTo(0, y);
   if (fresh) { const t = root.querySelector('[data-edit="' + fresh + '"]'); if (t) { t.focus({preventScroll: true}); if (t.scrollIntoView) t.scrollIntoView({block: 'nearest'}); } }
   else if (fk) { const n = root.querySelector('[data-fk="' + fk + '"]'); if (n) n.focus({preventScroll: true}); }
-  if (scrollTo) { const el = document.getElementById(scrollTo); if (el) el.scrollIntoView({block: /^(file|sec)-/.test(scrollTo) ? 'start' : 'center'}); scrollTo = null; }
+  if (scrollTo === 'top') { window.scrollTo(0, 0); scrollTo = null; }
+  if (scrollTo) { const el = document.getElementById(scrollTo); if (el) el.scrollIntoView({block: /^(file|sec|L)-/.test(scrollTo) ? 'start' : 'center'}); scrollTo = null; }
   if (S.flash) setTimeout(() => { S.flash = ''; }, 0);
   document.getElementById('status').textContent = S.status; S.status = '';
   persist();
-  drawEdges();
+  savePlace();
   paintLive();
 }
 document.addEventListener('input', e => {
@@ -828,11 +915,11 @@ document.addEventListener('input', e => {
   if (k === '__review') S.review = e.target.value;
   else if (k.startsWith('own:')) { const o = ownByKey(k.slice(4)); if (o) o.body = e.target.value; }
   else S.edits[k] = e.target.value;
+  const tab = document.querySelector('[data-fk="stage-send"]'); if (tab) tab.textContent = sendLabel();  // an empty comment is not sent, so typing changes the count
   persist();
 });
 document.addEventListener('click', e => { const el = e.target.closest('[data-act]'); if (el && !el.disabled) act(el.dataset.act, el.dataset.id); });
-window.addEventListener('resize', drawEdges);
-if (document.fonts && document.fonts.ready) document.fonts.ready.then(drawEdges);
+window.addEventListener('scroll', tabSide, {passive: true});
 document.title = D.title + (D.ref ? ' (' + D.ref + ')' : '') + ' - walkthrough';
 render();
 if (restoreAt) {  // back to the same place in the same file, once layout and fonts have settled

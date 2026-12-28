@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /* Usage: node smoke.js page.html
-   Runs the page's script against a stub DOM in eight modes (static, served PR, saved state, a PR that moved, existing
-   threads, local changes, a later round, expanded context), fires every action on every file, focus
-   item, draft and comment of your own, and fails on any exception or on broken output such as
+   Runs the page's script against a stub DOM, walking its three stages (brief, review, send) in eight modes (static, served PR, saved state, a PR that moved, existing
+   threads, local changes, a later round, expanded context), fires every action on every file, judgment
+   item, skim group, draft and comment of your own, and fails on any exception or on broken output such as
    "undefined" or a missing section. No dependencies. */
 const fs = require('fs'), vm = require('vm');
 const html = fs.readFileSync(process.argv[2], 'utf8');
@@ -18,39 +18,48 @@ function run(mode, data, extra) {
     console, JSON, Math, Object, Array, Set, String, Number, Promise, Error, isFinite, Infinity,
     document: {getElementById: el, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, activeElement: null, fonts: null, title: '',
       createElement: () => ({style: {}, select() {}, remove() {}}), body: {appendChild() {}}, execCommand() {}},
-    window: {addEventListener() {}, scrollTo() {}, scrollY: 0, isSecureContext: false},
+    window: {addEventListener() {}, scrollTo() {}, scrollBy() {}, scrollY: 0, isSecureContext: false},
     navigator: {}, localStorage: {getItem: () => null, setItem() {}},
     setTimeout: () => 0, setInterval: () => 0, clearTimeout() {}, confirm: () => false, fetch: () => Promise.resolve({ok: true, json: () => ({})}),
   };
   ctx.window.document = ctx.document;
   const probe = `
-    const page = () => document.getElementById('root').innerHTML; const initial = page(); const out = []; const ownAtLoad = S.own.map(o => [o.key, !!o.outdated, o.end ? o.end.line : 0]);
+    const page = () => document.getElementById('root').innerHTML;
+    /* the brief, every file and the send page, as one string */
+    const whole = () => { const was = [S.stage, S.cur]; let h = ''; act('stage', 'brief'); h += page(); FILES.forEach(f => { act('jump', f.id); if (S.collapsed.has(f.id)) act('toggle', f.id); h += page(); }); act('stage', 'send'); h += page(); [S.stage, S.cur] = was; render(); return h; };
+    const opening = page(), initial = whole(); const out = []; const ownAtLoad = S.own.map(o => [o.key, !!o.outdated, o.end ? o.end.line : 0]);
     const step = (a, id) => { try { act(a, id); out.push(page()); } catch (e) { throw new Error(a + ' ' + id + ': ' + e.message); } };
     ${extra || ''}
-    FILES.forEach(f => { step('jump', f.id); step('mapsel', f.id); step('toggle', f.id); step('toggle', f.id); });
+    FILES.forEach(f => { step('jump', f.id); step('toggle', f.id); step('toggle', f.id); });
     FOCUS.forEach(x => step('jump', x.file + ':' + x.line));
-    CM.forEach(c => { step('jump', c.fid + ':' + c.line + ':cm'); step('approve', c.key); step('unapprove', c.key); step('dismiss', c.key); step('restore', c.key); step('pv', c.key + ':1'); step('pv', c.key + ':0'); });
+    const start = [...S.viewed], asks = (JUDGE || []).map((x, i) => { step('ask', String(i)); const o = asked(x), hit = !!o && o.body === x.question && page().includes('id="cm-' + o.key + '"'); step('stage', 'brief'); const linked = page().includes('Go to your question'); o.body = ''; act('owndel', o.key); return hit && linked; });
+    const skims = SKIM.map((g, i) => { S.viewed.clear(); step('stage', 'brief'); step('skimshow', String(i)); step('skimview', String(i)); const all = S.viewed.size === g.files.length; step('skimview', String(i)); step('skimshow', String(i)); return all && !S.viewed.size; });
+    start.forEach(id => S.viewed.add(id));
+    CM.forEach(c => { step('jump', c.fid + ':' + c.line + ':cm'); step('approve', c.key); step('unapprove', c.key); step('dismiss', c.key); step('restore', c.key); step('edit', c.key); step('edit', c.key); step('stage', 'send'); step('approve', c.key); step('unapprove', c.key); });
     /* your own comments: a range in every file's first hunk, a whole-file comment, a reply on every thread */
     FILES.forEach(f => { const h = (f.diff || [])[0]; if (h) step('ownrange', f.id + '|0|0|' + Math.min(2, h.rows.length - 1)); step('ownfile', f.id); });
     THREADS.forEach(t => { step('reply', t.id); step('thopen', t.id); step('thopen', t.id); });
-    const ownCount = S.own.filter(o => !o.outdated).length, ownRendered = (page().match(/class="cm own (?!min)/g) || []).length;
-    S.own.forEach(o => { o.body = 'see \`x\` and **this**'; step('pv', o.key + ':1'); step('pv', o.key + ':0'); step('ownunapprove', o.key); step('ownapprove', o.key); step('jumpown', o.key); });
-    let prevHtml = ''; if (S.own[0]) { step('pv', S.own[0].key + ':1'); prevHtml = page(); step('pv', S.own[0].key + ':0'); }
-    const withOwn = page(), pay = payload();
-    const nav = draftList().filter(d => !d.skip).map(d => d.key), arrows = nav.every(k => page().includes('data-fk="nextcm-' + k + '"')), walked = nav.map(() => { step('nextcm', ''); return S.navKey; });
+    const ownCount = S.own.filter(o => !o.outdated).length, ownRendered = (whole().match(/class="cm own (?!min)/g) || []).length;
+    S.own.forEach(o => { o.body = 'see \`x\` and **this**'; step('edit', o.key); step('edit', o.key); step('ownunapprove', o.key); step('ownapprove', o.key); step('jumpown', o.key); });
+    let prevHtml = ''; if (S.own[0]) { S.ed[S.own[0].key] = false; step('jumpown', S.own[0].key); prevHtml = page(); }
+    const withOwn = whole(), pay = payload();
+    const nav = draftList().filter(d => !d.skip).map(d => d.key), arrows = nav.every(k => withOwn.includes('data-fk="nextcm-' + k + '"')), walked = nav.map(() => { step('nextcm', ''); return S.navKey; });
     CM.forEach(c => step('gocm', c.key)); step('prevcm', '');
     S.own.slice().forEach(o => { o.body = ''; step('owndel', o.key); });
-    ['sec-focus', 'sec-review', 'sec-map'].forEach(s => step('sec', s));
+    STAGES.forEach(s => step('stage', s[0]));
+    const open = CM.filter(c => stateOf(c) === 'draft').map(c => c.key), reached = open.map(() => { step('nextopen', ''); const k = S.navKey; act('approve', k); return k; }); open.forEach(k => act('unapprove', k)); step('nextopen', '');
     EVENTS.forEach(e => { step('event', e[0]); step('ready', ''); step('ready', ''); });
-    step('desc', ''); step('desc', ''); step('onlyround', ''); step('onlyround', ''); step('copyall', '');
+    step('desc', ''); step('desc', ''); step('descall', ''); step('descall', ''); step('onlyround', ''); step('onlyround', ''); step('copyall', '');
     FILES.forEach(f => { step('viewed', f.id); step('viewed', f.id); });
     FILES.forEach(f => { if (S.viewed.has(f.id)) step('viewed', f.id); });
-    ({first: initial, all: out, nav, walked, arrows, withOwn, prevHtml, pay, ownAtLoad, n: {files: FILES.length, cm: CM.length, focus: FOCUS.length, threads: THREADS.length, live: LIVE, local: LOCAL, ownCount, ownRendered, ownLeft: S.own.length, expandable: FILES.some(f => (f.diff || []).length && !isNewOrGone(f))}});`;
+    FILES.forEach(f => { step('jump', f.id); step('viewnext', f.id); step('viewed', f.id); });
+    const last = whole();
+    ({opening, first: initial, last, open: open.length, reached: new Set(reached).size, all: out, nav, walked, arrows, withOwn, prevHtml, pay, ownAtLoad, n: {files: FILES.length, cm: CM.length, focus: JUDGE ? 0 : FOCUS.length, judge: JUDGE && JUDGE.length, skim: SKIM.length, asks: asks.every(Boolean), skims: skims.every(Boolean), dirty: SKIM.some(g => g.files.some(f => cmOf(f.id).length || thOf(f).length)), threads: THREADS.length, live: LIVE, local: LOCAL, ownCount, ownRendered, ownLeft: S.own.length, expandable: FILES.some(f => (f.diff || []).length && !isNewOrGone(f))}});`;
   let r;
   try { r = vm.runInNewContext(app + '\n' + probe, ctx, {filename: 'app.js'}); }
   catch (e) { check(mode + ' runs', false, e.message); return; }
-  const last = r.all[r.all.length - 1] || r.first;
-  for (const [i, h] of [r.first, ...r.all.filter(x => !x.startsWith('reply-'))].entries()) {
+  const last = r.last;
+  for (const [i, h] of [r.first, r.last, ...r.all.filter(x => !x.startsWith('reply-'))].entries()) {
     const text = h.replace(/<textarea[\s\S]*?<\/textarea>/g, '').replace(/<[^>]+>/g, ' ');
     const bad = text.match(/\b(undefined|NaN|Infinity)\b|\[object Object\]/);
     if (bad) { check(mode + ' output clean', false, 'step ' + i + ' shows "' + bad[0] + '"'); break; }
@@ -58,7 +67,15 @@ function run(mode, data, extra) {
   const count = (h, s) => (h.match(new RegExp(s, 'g')) || []).length;
   check(mode + ' renders every file', count(last, 'class="file"') === r.n.files, count(last, 'class="file"') + ' of ' + r.n.files);
   check(mode + ' renders every Claude draft', count(last, 'id="cm-f') === r.n.cm, count(last, 'id="cm-f') + ' of ' + r.n.cm);
-  check(mode + ' renders focus items', count(last, 'class="rk"') === r.n.focus, count(last, 'class="rk"') + ' of ' + r.n.focus);
+  check(mode + ' renders focus items', count(last, 'class="fi"') === r.n.focus, count(last, 'class="fi"') + ' of ' + r.n.focus);
+  if (r.n.judge !== null) check(mode + ' renders judgment items', count(last, 'class="ji"') === r.n.judge && last.includes('Needs your judgment'), count(last, 'class="ji"') + ' of ' + r.n.judge);
+  check(mode + ' renders skim groups', count(last, 'class="si(?: seen)?"') === r.n.skim, count(last, 'class="si(?: seen)?"') + ' of ' + r.n.skim);
+  check(mode + ' opens each question as a comment to edit', r.n.asks);
+  check(mode + ' marks a skim group viewed and back', r.n.skims);
+  check(mode + ' keeps drafts and threads out of skim groups', !r.n.dirty);
+  check(mode + ' opens on the brief', r.opening.includes('id="sec-brief"'));
+  check(mode + ' lists every draft on the send page', count(last.slice(last.lastIndexOf('id="sec-review"')), 'data-fk="all-f') === r.n.cm);
+  check(mode + ' Next draft reaches every undecided draft', r.reached === r.open, r.reached + ' of ' + r.open);
   check(mode + ' submit button only when served', /data-act="submit"/.test(last) === r.n.live);
   check(mode + ' renders every comment of yours', r.n.ownRendered === r.n.ownCount, r.n.ownRendered + ' of ' + r.n.ownCount);
   check(mode + ' deletes empty comments of yours', r.n.ownLeft === 0, r.n.ownLeft + ' left');
@@ -68,7 +85,7 @@ function run(mode, data, extra) {
   check(mode + ' Next visits every draft once', new Set(r.walked).size === r.nav.length, new Set(r.walked).size + ' of ' + r.nav.length);
   check(mode + ' payload carries your comments', lines.length + r.pay.files.length + replies.length === r.n.ownCount, JSON.stringify({lines: lines.length, files: r.pay.files.length, replies: replies.length}));
   check(mode + ' ranges carry a start line', lines.every(c => c.start_line == null || c.start_line !== c.line || c.start_side !== c.side));
-  return {replyOk: r.all.includes('reply-ok'), first: r.first, last, withOwn: r.withOwn, n: r.n, pay: r.pay, ownAtLoad: r.ownAtLoad};
+  return {replyOk: r.all.includes('reply-ok'), opening: r.opening, first: r.first, last, withOwn: r.withOwn, n: r.n, pay: r.pay, ownAtLoad: r.ownAtLoad};
 }
 
 const clone = () => JSON.parse(JSON.stringify(base));
@@ -77,7 +94,7 @@ const keys = base.files.flatMap(f => (f.comments || []).map((c, i) => f.id + '.'
 
 run('static', (() => { const d = clone(); delete d.post; delete d.saved; delete d.threads; return d; })());
 const pr = run('served PR', (() => { const d = live(clone()); d.pr_body = '## Why\n\nLong *description* with `code`\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n- [x] done\n- top\n  - nested a\n  - nested b\n- after'; return d; })());
-if (pr) check('PR: description shown rendered by default', pr.first.includes('class="panel desc') && pr.first.includes('<i>description</i>') && pr.first.includes('<code>code</code>') && pr.first.includes('<th>a</th>') && pr.first.includes('class="mdh h2"') && pr.first.includes('class="task"'));
+if (pr) check('PR: description shown on the brief', pr.opening.includes('PR description</h2>') && pr.first.includes('<i>description</i>') && pr.first.includes('<code>code</code>') && pr.first.includes('<th>a</th>') && pr.first.includes('class="mdh h2"') && pr.first.includes('class="task"'));
 
 const saved = live(clone()), quiet = base.files.find(f => !(f.comments || []).length) || base.files[0];
 saved.saved = {dec: {}, edits: {}, review: 'r', event: 'APPROVE', viewed: [quiet.id], reviewUrl: 'https://example.test/r', posted: []};
@@ -86,10 +103,10 @@ if (keys[1]) saved.saved.dec[keys[1]] = 'dismissed';
 if (keys[2]) saved.saved.edits[keys[2]] = 'edited';
 const s = run('served with saved state', saved);
 if (s) {
-  if (keys[0]) check('saved: posted draft is read-only', /readonly/.test((s.first.split('id="cm-' + keys[0] + '"')[1] || '').split('id="cm-')[0]));
-  if (keys[1]) check('saved: dismissed draft offers Restore', s.first.includes('data-act="restore" data-id="' + keys[1] + '"'));
-  if (keys[2]) check('saved: edited text restored', s.first.includes('>edited</textarea>'));
-  check('saved: viewed file starts collapsed', !s.first.includes('aria-label="Diff of ' + quiet.path + '"'));
+  if (keys[0]) check('saved: posted draft is read-only', !/data-act="(edit|unapprove)"/.test((s.first.split('id="cm-' + keys[0] + '"')[1] || '').split('class="fend"')[0].split('id="cm-')[0]));
+  if (keys[1]) check('saved: skipped draft stays readable', (s.first.split('id="cm-' + keys[1] + '"')[1] || '').split('id="cm-')[0].includes('stc dismissed'));
+  if (keys[2]) check('saved: edited text restored', s.first.includes('<p>edited</p>'));
+  check('saved: viewed file is marked', s.first.includes('data-id="' + quiet.id + '" data-fk="viewed-' + quiet.id + '" aria-pressed="true"'));
   check('saved: submit disabled after a submitted review', /data-act="submit"[^>]*disabled/.test(s.first));
 }
 
@@ -133,8 +150,8 @@ if (t) {
 const loc = live(clone()); loc.mode = 'local'; loc.url = '';
 const l = run('local changes', loc);
 if (l) {
-  check('local: verdicts are Questions, Fix these, Looks good', ['Questions', 'Fix these', 'Looks good'].every(x => l.first.includes('>' + x + '<')));
-  check('local: sends to Claude', l.first.includes('Send to Claude'));
+  check('local: verdicts are Questions, Fix these, Looks good', ['Questions', 'Fix these', 'Looks good'].every(x => l.first.includes('<b>' + x + '</b>')));
+  check('local: sends to Claude', l.first.includes('Send fixes to Claude'));
 }
 
 const rnd = live(clone()); rnd.mode = 'local'; rnd.url = ''; rnd.round = {label: 'Round 2', note: 'fixes'};
@@ -153,4 +170,4 @@ const ex = run('expanded context', live(clone()), `
 if (ex && ex.n.expandable) check('expand: context rows rendered', (ex.withOwn.match(/class="dr ctx"/g) || []).length > 0);
 
 if (failed) { console.error(failed + ' check(s) failed'); process.exit(1); }
-console.log('smoke ok: 8 modes, every action on ' + base.files.length + ' files, ' + keys.length + ' drafts, ' + (base.focus || []).length + ' focus items, own comments, replies, expand, rounds');
+console.log('smoke ok: 8 modes, every action on ' + base.files.length + ' files, ' + keys.length + ' drafts, ' + (base.judgment || base.focus || []).length + ' judgment items, ' + (base.skim || []).length + ' skim groups, own comments, replies, expand, rounds');

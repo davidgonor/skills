@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Usage: render.py data.json change.diff out.html [--round round.diff]
 Builds one self-contained page from index.html, app.css, app.js, data.json and the full unified diff. Every file in the
-diff must be in data.json and the reverse; every comment and focus line must be a new-side line in
+diff must be in data.json and the reverse; every comment, judgment and focus line must be a new-side line in
 the diff (GitHub cannot attach an inline comment anywhere else), except a file marked "gone" and a
-comment or focus item marked "outdated", which serve.py's refresh keeps for the reader. A comment with
+comment, judgment or focus item marked "outdated", which serve.py's refresh keeps for the reader. A comment with
 "reply_to" must name a thread on its file, when the threads are known. With --round (the diff of what
 changed since the previous review round), changed lines are flagged so the page can highlight them."""
 import copy, json, pathlib, re, sys
@@ -74,6 +74,25 @@ def render(data, diff_text, round_text=None):
             errs.append(f"focus names unknown file id {x['file']}")
         elif x["line"] not in {r[3] for h in f["diff"] for r in h["rows"]} and not x.get("outdated"):
             errs.append(f"focus line not in the diff: {f['path']}:{x['line']}")
+    for x in data.get("judgment", []):
+        f = by_id.get(x.get("file"))
+        errs += [f"judgment item needs {k}: {x.get('question') or x}" for k in ("question", "risk", "checked", "open") if not str(x.get(k) or "").strip()]
+        if not f:
+            errs.append(f"judgment names unknown file id {x.get('file')}")
+        elif x.get("line") not in {r[3] for h in f["diff"] for r in h["rows"]} and not x.get("outdated"):
+            errs.append(f"judgment line not in the diff: {f['path']}:{x.get('line')}")
+    asked, grouped = {x.get("file") for x in data.get("judgment", [])}, set()
+    for g in data.get("skim", []):
+        errs += [f"skim group needs {k}: {g.get('title') or g}" for k in ("title", "why") if not str(g.get(k) or "").strip()]
+        for i in g.get("files", []):
+            f = by_id.get(i)
+            if not f:
+                errs.append(f"skim names unknown file id {i}")
+            elif f.get("comments") or i in asked:
+                errs.append(f"not safe to skim, it has a draft or a judgment item: {f['path']}")
+            elif i in grouped:
+                errs.append(f"in two skim groups: {f['path']}")
+            grouped.add(i)
     if errs:
         sys.exit("render.py: " + "\n  ".join(errs))
     payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
