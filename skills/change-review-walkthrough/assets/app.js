@@ -7,7 +7,7 @@ const FILES = D.files, BASE = D.base || 'base', LIVE = !!D.post, FOCUS = D.focus
 const JUDGE = D.judgment || null;
 const LOCAL = D.mode === 'local';
 const byId = Object.fromEntries(FILES.map(f => [f.id, f]));
-const idxOf = id => FILES.findIndex(f => f.id === id);
+const IDX = Object.fromEntries(FILES.map((f, i) => [f.id, i])), idxOf = id => id in IDX ? IDX[id] : -1;
 const base = p => p.split('/').pop();
 const dirOf = p => p.includes('/') ? p.split('/').slice(0, -1).join('/') + '/' : '';
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -140,9 +140,10 @@ const ORPHANS = THREADS.filter(t => !FILES.some(f => f.path === t.path));
 const ROUND = D.round && D.round.label ? D.round : null;
 const LV = D.live || null;
 const inRound = f => (f.diff || []).some(h => h.rows.some(r => r[4]));
+const shownFiles = () => FILES.filter(f => !S.onlyRound || inRound(f));
 const EVENTS = LOCAL ? [['QUESTIONS', 'Questions'], ['FIX', 'Fix these'], ['APPROVE', 'Looks good']] : [['COMMENT', 'Comment'], ['APPROVE', 'Approve'], ['REQUEST_CHANGES', 'Request changes']];
 
-/* The page has three stages: brief (where to look), review (one file at a time) and send (what goes out). */
+/* The page has three stages: brief (where to look), review (every file, one after the other) and send (what goes out). */
 const STAGES = [['brief', 'Brief'], ['review', 'Review'], ['send', 'Send']];
 const S = {stage: 'brief', cur: START.id, viewed: new Set(), collapsed: new Set(FILES.filter(f => f.generated).map(f => f.id)), edits: {}, dec: {}, event: LOCAL ? 'FIX' : 'COMMENT', ready: false,
   own: [], nid: 0, posted: {}, err: {}, busy: '', copied: '', flash: '', status: '', review: (D.review && D.review.body) || '', reviewUrl: '', reviewErr: '', reviewWarn: '',
@@ -299,7 +300,9 @@ function header() {
 }
 
 /* every draft comment, yours and Claude's, in the order the page shows them: [file, hunk, row, place within the row] */
+let listed = null;  // the list while the review files are drawn, since every comment shows its place in it
 function draftList() {
+  if (listed) return listed;
   const rowAt = (f, test) => { for (let h = 0; h < (f.diff || []).length; h++) { const i = f.diff[h].rows.findIndex(test); if (i >= 0) return [h, i]; } return null; };
   const lineAt = (f, side, line) => rowAt(f, r => side === 'LEFT' ? r[0] === '-' && r[2] === line : r[0] !== '-' && r[3] === line);
   const out = [];
@@ -345,24 +348,23 @@ function cardNav(key) {
   return '<span class="cmnav">' + btn('prevcm', key, 'btn sm', '&#8593;', 'prevcm-' + key, 'title="Previous draft comment (p)" aria-label="Previous draft comment"' + off) +
     '<span>' + (at < 0 ? '&ndash;' : at + 1) + '/' + L.length + '</span>' + btn('nextcm', key, 'btn sm', '&#8595;', 'nextcm-' + key, 'title="Next draft comment (n)" aria-label="Next draft comment"' + off) + '</span>';
 }
-/* the next draft you have not decided on, after the one you were last on; wraps around */
-function nextOpen() {
+/* the next draft you have not decided on, after the one you were last on in this file; wraps around */
+function nextOpen(fid) {
   const L = draftList(), open = d => { const c = CM.find(x => x.key === d.key); return !!c && stateOf(c) === 'draft'; };
-  let i = L.findIndex(d => d.key === S.navKey && d.fid === S.cur);
-  if (i < 0) i = L.findIndex(d => d.pos[0] >= idxOf(S.cur)) - 1;
+  let i = L.findIndex(d => d.key === S.navKey && d.fid === fid);
+  if (i < 0) i = L.findIndex(d => d.pos[0] >= idxOf(fid)) - 1;
   if (i < -1) i = -1;
   for (let k = 1; k <= L.length; k++) { const d = L[(i + k) % L.length]; if (open(d)) return d.key; }
   return '';
 }
-function nextButton() {
+function nextButton(f) {
   if (S.reviewUrl) return '';
-  const k = nextOpen(), here = cmOf(S.cur).some(c => stateOf(c) === 'draft'), cls = 'btn' + (here ? '' : ' pri');
-  return k ? btn('nextopen', '', cls, 'Next draft', 'nextopen') : btn('stage', 'send', cls, 'Choose verdict', 'nextopen');
+  const k = nextOpen(f.id), here = cmOf(f.id).some(c => stateOf(c) === 'draft'), cls = 'btn' + (here ? '' : ' pri');
+  return k ? btn('nextopen', f.id, cls, 'Next draft', 'nextopen-' + f.id) : btn('stage', 'send', cls, 'Choose verdict', 'nextopen-' + f.id);
 }
 
 function sidebar() {
-  const shown = FILES.filter(f => !S.onlyRound || inRound(f));
-  const files = shown.map(f => {
+  const files = shownFiles().map(f => {
     const ds = cmOf(f.id), left = ds.filter(c => stateOf(c) === 'draft').length, own = S.own.filter(o => o.fid === f.id).length, th = thOf(f).length;
     const facts = [left ? '<b>' + left + ' to decide</b>' : ds.length ? 'Decided' : '', own ? own + ' yours' : '', th ? plural(th, 'thread') : '', f.generated ? 'generated' : '', ROUTINE.has(f.id) ? 'safe to skim' : '', f.gone ? 'no longer in the PR' : '', ROUND && inRound(f) ? 'changed in ' + esc(ROUND.label) : ''].filter(Boolean);
     return '<li>' + btn('jump', f.id, 'sf' + (S.viewed.has(f.id) ? ' done' : '') + (f.id === S.cur ? ' sel' : ''),
@@ -568,7 +570,7 @@ function note(f) {
     ((f.added || []).length ? '<ul class="ad">' + list(f.added) + '</ul>' : '') +
     ((f.lost || []).length ? '<ul class="lo">' + list(f.lost.map(x => 'lost versus ' + BASE + ': ' + x)) + '</ul>' : '') +
     ((f.checks || []).length ? '<ul class="ck" aria-label="Checked by Claude">' + list(f.checks) + '</ul>' : '') +
-    (deps ? '<p class="bl">Builds on ' + deps + '</p>' : '') + (S.reviewUrl ? '' : '<p class="ro">Select line numbers (click, drag, or click then shift-click) to write your own comment.</p>') + '</div>';
+    (deps ? '<p class="bl">Builds on ' + deps + '</p>' : '') + (S.reviewUrl || f !== shownFiles()[0] ? '' : '<p class="ro">Select line numbers (click, drag, or click then shift-click) to write your own comment.</p>') + '</div>';
 }
 
 /* the body shared by every draft: rendered text, or a text box while you edit it. New comments of yours open in the text box. */
@@ -660,6 +662,12 @@ const outBox = c => '<div class="cm min ' + c.sev + '" id="cm-' + c.key + '" rol
 const outOwn = o => '<div class="cm own min" id="cm-' + o.key + '" role="group" aria-label="Your outdated comment"><div class="ch"><b>You</b><span>' + esc(ownLabel(o)) + '</span><span class="stc outdated">Outdated</span></div>' +
   '<p class="ro">Your text is kept.</p><div class="md">' + md(o.body || '(empty)') + '</div>' + (S.reviewUrl ? '' : btn('owndel', o.key, 'btn', 'Delete', 'odel-' + o.key)) + '</div>';
 
+/* a hunk's highlighted lines; they never change, so they are worked out once */
+const HL = new WeakMap();
+function hlHunk(h, L) {
+  if (!HL.has(h)) { const so = {}, sn = {}; HL.set(h, h.rows.map(r => hlRow(r[1], r[0], L, so, sn))); }  // open block comment / string on the old and new side
+  return HL.get(h);
+}
 function hlRow(code, t, L, so, sn) {
   if (t === '-') return hl(code, L, so);
   const out = hl(code, L, sn);
@@ -667,7 +675,15 @@ function hlRow(code, t, L, so, sn) {
   return out;
 }
 
+/* Every action redraws the review stage, so a file with nobody's comments on it reuses its diff until something it shows changes. */
+const DRAWN = {};
 function diffView(f) {
+  if (cmOf(f.id).length || thOf(f).length || S.own.some(o => o.fid === f.id)) return drawDiff(f);
+  const key = JSON.stringify([S.onlyRound, S.exp[f.id], !!S.ft[f.id], S.err['file-' + f.id], S.flash.startsWith('L-' + f.id + '-') && S.flash]);
+  if (!DRAWN[f.id] || DRAWN[f.id].key !== key) DRAWN[f.id] = {key, html: drawDiff(f)};
+  return DRAWN[f.id].html;
+}
+function drawDiff(f) {
   const cms = cmOf(f.id), ths = thOf(f), placed = new Set(), G = gaps(f), H = f.diff || [];
   const own = S.own.filter(o => o.fid === f.id && !o.outdated), lost = lostOf(f.id), lostOwn = S.own.filter(o => o.fid === f.id && o.outdated);
   const at = (side, ln) => ln === '' ? [] : ths.filter(t => t.line === ln && (t.side === 'LEFT') === (side === 'LEFT'));
@@ -677,15 +693,15 @@ function diffView(f) {
     if (S.onlyRound && !h.rows.some(r => r[4])) return;
     const gap = gapView(f, hi, G[hi]), hid = G[hi].b >= G[hi].a;  // without a server the hidden lines cannot be shown, only named
     body += gap || (hid && !isNewOrGone(f) ? '<div class="hh">' + unchanged(G[hi].a, G[hi].b) + '</div>' : '');
-    const L = langOf(f.path), so = {}, sn = {};  // open block comment / string on the old and new side
+    const code = hlHunk(h, langOf(f.path));
     h.rows.forEach((r, i) => {
-      const [t, code, o, n, fresh] = r, here = n === '' || t === '-' ? [] : cms.filter(c => c.line === n && !threadOf(c));
+      const [t, , o, n, fresh] = r, here = n === '' || t === '-' ? [] : cms.filter(c => c.line === n && !threadOf(c));
       const th = (t === '-' ? at('LEFT', o) : at('RIGHT', n)).filter(x => !placed.has(x));
       th.forEach(x => placed.add(x));
       const mine = own.filter(x => x.kind === 'line' && x.h === hi && x.hi === i);
       body += '<div class="dr' + (t === '+' ? ' add' : t === '-' ? ' del' : '') + (fresh ? ' rnd' : '') + (here.length ? ' has' : '') + (th.length ? ' hasth' : '') + (picked(hi, i) ? ' mine' : '') +
         (n !== '' && S.flash === 'L-' + f.id + '-' + n ? ' flash' : '') + '" data-r="' + f.id + '|' + hi + '|' + i + '"' + (n !== '' ? ' id="L-' + f.id + '-' + n + '"' : '') + '>' +
-        '<span class="ln" title="Select to comment" aria-hidden="true">' + o + '</span><span class="ln" title="Select to comment" aria-hidden="true">' + n + '</span><span class="sg" aria-hidden="true">' + (t === ' ' ? '' : t) + '</span><span class="cd">' + hlRow(code, t, L, so, sn) + '</span></div>' +
+        '<span class="ln" title="Select to comment" aria-hidden="true">' + o + '</span><span class="ln" title="Select to comment" aria-hidden="true">' + n + '</span><span class="sg" aria-hidden="true">' + (t === ' ' ? '' : t) + '</span><span class="cd">' + code[i] + '</span></div>' +
         (th.length || here.length || mine.length ? '<div class="talk">' + th.map(x => thBox(x)).join('') + here.map(cmBox).join('') + mine.map(ownBox).join('') + '</div>' : '');
     });
   });
@@ -699,16 +715,16 @@ function diffView(f) {
 
 /* the file to open after this one: the next you have not viewed, then any you passed over */
 function fileAfter(f) {
-  const L = FILES.filter(x => !S.onlyRound || inRound(x)), i = L.indexOf(f);
+  const L = shownFiles(), i = L.indexOf(f);
   return L.slice(i + 1).concat(L.slice(0, Math.max(i, 0))).find(x => !S.viewed.has(x.id));
 }
 function fileView(f) {
   const col = S.collapsed.has(f.id), v = S.viewed.has(f.id), after = fileAfter(f);
-  return '<section class="file" id="file-' + f.id + '" aria-label="' + esc(f.path) + '"><div class="fhd"><h1 class="path">' + esc(f.path) + ' ' + stat(f) + '</h1>' +
+  return '<section class="file" id="file-' + f.id + '" aria-label="' + esc(f.path) + '"><div class="fhd"><h2 class="path">' + esc(f.path) + ' ' + stat(f) + '</h2>' +
     (f.generated ? '<span class="chip">generated</span>' : '') + goneBadge(f) + roundBadge(f) + (S.reviewUrl ? '' : btn('ownfile', f.id, 'txt', 'Comment on file', 'of-' + f.id)) +
-    btn('viewed', f.id, 'tog' + (v ? ' on' : ''), '<i class="bx" aria-hidden="true"></i>Viewed', 'viewed-' + f.id, 'aria-pressed="' + v + '"') + nextButton() + '</div>' + note(f) +
+    btn('viewed', f.id, 'tog' + (v ? ' on' : ''), '<i class="bx" aria-hidden="true"></i>Viewed', 'viewed-' + f.id, 'aria-pressed="' + v + '"') + nextButton(f) + '</div>' + note(f) +
     (col ? '<div class="gen"><p>Generated file, hidden by default.</p>' + btn('toggle', f.id, 'btn', 'Show the diff', 'tog-' + f.id) + '</div>' : diffView(f)) +
-    '<div class="fend">' + (after ? btn('viewnext', f.id, 'btn', 'Mark viewed and open ' + esc(base(after.path)), 'viewnext') : btn('viewnext', f.id, 'btn', 'Mark viewed and choose your verdict', 'viewnext')) + '</div></section>';
+    '<div class="fend">' + (after ? btn('viewnext', f.id, 'btn', 'Mark viewed and open ' + esc(base(after.path)), 'viewnext-' + f.id) : btn('viewnext', f.id, 'btn', 'Mark viewed and choose your verdict', 'viewnext-' + f.id)) + '</div></section>';
 }
 
 function orphanView() {
@@ -717,10 +733,16 @@ function orphanView() {
     ORPHANS.map(t => '<p class="ref">' + esc(t.path) + '</p>' + thBox(t, true)).join('') + '</section>';
 }
 
+/* the review stage as [file id, html] pairs, so paint() can replace only the files that changed */
+let painted = null;
+function reviewFiles() {
+  listed = draftList();
+  try { return shownFiles().map(f => [f.id, fileView(f)]); } finally { listed = null; }
+}
 function view() {
-  if (S.onlyRound && !inRound(byId[S.cur])) S.cur = (FILES.find(inRound) || START).id;
-  return header() + '<div id="livebar" aria-live="polite">' + (barShown = liveBar()) + '</div>' +
-    (S.stage === 'brief' ? briefView() : S.stage === 'send' ? sendView() : '<main class="work">' + sidebar() + fileView(byId[S.cur]) + '</main>');
+  painted = S.stage === 'review' ? new Map(reviewFiles()) : null;
+  return '<div id="head">' + header() + '</div><div id="livebar" aria-live="polite">' + (barShown = liveBar()) + '</div>' +
+    (S.stage === 'brief' ? briefView() : S.stage === 'send' ? sendView() : '<main class="work">' + sidebar() + '<div class="files">' + [...painted.values()].join('') + '</div></main>');
 }
 
 /* ---------- actions ---------- */
@@ -742,6 +764,9 @@ function expand(fid, g, dir) {
 }
 
 let scrollTo = null, focusNext = '';
+/* where the current file starts; the first one keeps the page header in view */
+const fileTop = () => { const f = shownFiles()[0]; return f && f.id !== S.cur ? 'file-' + S.cur : 'top'; };
+function fixCur() { if (S.onlyRound && !inRound(byId[S.cur])) S.cur = (FILES.find(inRound) || START).id; }
 function act(a, id) {
   if (a === 'jump') {
     const [fid, line, cm] = id.split(':');
@@ -753,8 +778,8 @@ function act(a, id) {
   }
   else if (a === 'jumpown' || a === 'gocm') gotoDraft(id);
   else if (a === 'nextcm' || a === 'prevcm') { if (id) S.navKey = id; stepDraft(a === 'nextcm' ? 1 : -1); if (id) focusNext = a + '-' + S.navKey; }
-  else if (a === 'nextopen') { const k = nextOpen(); if (k) gotoDraft(k); else { S.stage = 'send'; scrollTo = 'top'; } }
-  else if (a === 'stage') { S.stage = id; scrollTo = 'top'; S.status = STAGES.find(x => x[0] === id)[1]; }
+  else if (a === 'nextopen') { const k = nextOpen(id || S.cur); if (k) gotoDraft(k); else { S.stage = 'send'; scrollTo = 'top'; } }
+  else if (a === 'stage') { S.stage = id; scrollTo = id === 'review' ? fileTop() : 'top'; S.status = STAGES.find(x => x[0] === id)[1]; }
   else if (a === 'edit') { S.ed[id] = !S.ed[id]; if (S.ed[id]) S.focusKey = ownByKey(id) ? 'own:' + id : id; }
   else if (a === 'ask') {  // opens your own comment on that line with the question filled in, to edit or delete like any other
     const x = JUDGE[+id], f = byId[x.file]; let at = null;
@@ -792,7 +817,7 @@ function act(a, id) {
   else if (a === 'cmc') { S.cmc[id] = !S.cmc[id]; }
   else if (a === 'thopen') { S.thOpen[id] = !S.thOpen[id]; }
   else if (a === 'desc') { S.desc = !S.desc; }
-  else if (a === 'onlyround') { S.onlyRound = !S.onlyRound; }
+  else if (a === 'onlyround') { S.onlyRound = !S.onlyRound; fixCur(); scrollTo = fileTop(); }
   else if (a === 'ready') { S.ready = !S.ready; }
   else if (a === 'refresh') { doRefresh(); return; }
   else if (a === 'reload') { location.reload(); return; }
@@ -893,21 +918,62 @@ function fromPlace() {
   if (STAGES.some(x => x[0] === st)) S.stage = st;
   if (byId[id]) S.cur = id;
 }
-if (typeof location !== 'undefined') { fromPlace(); window.addEventListener('popstate', () => { fromPlace(); scrollTo = 'top'; render(); }); }
+if (typeof location !== 'undefined') { fromPlace(); if (S.stage === 'review' && !restoreAt) scrollTo = fileTop(); window.addEventListener('popstate', () => { fromPlace(); scrollTo = S.stage === 'review' ? fileTop() : 'top'; render(); }); }
+/* Scrolling runs on from one file into the next: the file under the top of the window is the current one, in the route and the address.
+   A jump picks its own file, which can sit lower down, so `pinned` holds that choice until you scroll. */
+let pinned = null, spying = false;
+function spy() {
+  spying = false;
+  if (S.stage !== 'review' || (pinned !== null && Math.abs(window.scrollY - pinned) < 2)) return;
+  pinned = null;
+  let id = '';
+  for (const el of root.querySelectorAll('section.file')) { if (id && el.getBoundingClientRect().top > 80) break; id = el.id.slice(5); }
+  if (!id || id === S.cur) return;
+  S.cur = id;
+  root.querySelectorAll('.sf').forEach(el => { const on = el.dataset.id === id; el.classList.toggle('sel', on); if (on) el.setAttribute('aria-current', 'true'); else el.removeAttribute('aria-current'); });
+  showInRoute();
+  try { history.replaceState(null, '', place()); } catch (e) {}  // scrolling is not a step for the back button
+}
+/* keep the current file visible in the route, without moving the page */
+function showInRoute() {
+  const side = root.querySelector('.side'), el = side && side.querySelector('.sf.sel'); if (!el) return;
+  const a = side.getBoundingClientRect(), b = el.getBoundingClientRect();
+  if (b.top < a.top + 8) side.scrollTop -= a.top + 8 - b.top; else if (b.bottom > a.bottom - 8) side.scrollTop += b.bottom - a.bottom + 8;
+}
+/* Draw the page. Within the review stage only the parts that changed are replaced; returns how far that moved the current file. */
+function paint() {
+  const was = painted, side = root.querySelector('.side'), at = side ? side.scrollTop : 0, files = root.querySelector('.files');
+  const next = was && files && S.stage === 'review' ? reviewFiles() : null;
+  let moved = 0;
+  if (!next || next.length !== was.size || next.some(([id]) => !was.has(id))) root.innerHTML = view();
+  else {
+    document.getElementById('head').innerHTML = header();
+    side.outerHTML = sidebar();
+    const top = () => document.getElementById('file-' + S.cur).getBoundingClientRect().top, y = top();
+    next.forEach(([id, h]) => { if (was.get(id) !== h) document.getElementById('file-' + id).outerHTML = h; });
+    painted = new Map(next); moved = top() - y;
+  }
+  const now = root.querySelector('.side'); if (now) { now.scrollTop = at; showInRoute(); }
+  if (painted && S.flash) painted.set(S.cur, '');  // drawn again next time, without the flash
+  return moved;
+}
 function render() {
   const ae = document.activeElement, fk = focusNext || (ae && ae.dataset ? ae.dataset.fk : null), y = window.scrollY;
   focusNext = '';
-  root.innerHTML = view();
+  fixCur();
+  const moved = paint();
   const fresh = S.focusKey; S.focusKey = '';
-  if (!scrollTo) window.scrollTo(0, y);
+  const jumped = !!scrollTo;
+  if (!scrollTo) window.scrollTo(0, y + moved);
+  savePlace();  // before a jump scrolls, so Back returns to where you were
   if (fresh) { const t = root.querySelector('[data-edit="' + fresh + '"]'); if (t) { t.focus({preventScroll: true}); if (t.scrollIntoView) t.scrollIntoView({block: 'nearest'}); } }
   else if (fk) { const n = root.querySelector('[data-fk="' + fk + '"]'); if (n) n.focus({preventScroll: true}); }
   if (scrollTo === 'top') { window.scrollTo(0, 0); scrollTo = null; }
   if (scrollTo) { const el = document.getElementById(scrollTo); if (el) el.scrollIntoView({block: /^(file|sec|L)-/.test(scrollTo) ? 'start' : 'center'}); scrollTo = null; }
+  if (jumped) pinned = window.scrollY;
   if (S.flash) setTimeout(() => { S.flash = ''; }, 0);
   document.getElementById('status').textContent = S.status; S.status = '';
   persist();
-  savePlace();
   paintLive();
 }
 document.addEventListener('input', e => {
@@ -919,7 +985,7 @@ document.addEventListener('input', e => {
   persist();
 });
 document.addEventListener('click', e => { const el = e.target.closest('[data-act]'); if (el && !el.disabled) act(el.dataset.act, el.dataset.id); });
-window.addEventListener('scroll', tabSide, {passive: true});
+window.addEventListener('scroll', () => { tabSide(); if (!spying) { spying = true; requestAnimationFrame(spy); } }, {passive: true});
 document.title = D.title + (D.ref ? ' (' + D.ref + ')' : '') + ' - walkthrough';
 render();
 if (restoreAt) {  // back to the same place in the same file, once layout and fonts have settled

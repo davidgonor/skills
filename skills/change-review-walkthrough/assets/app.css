@@ -102,7 +102,7 @@ a{color:var(--link)}
 .si.seen h3{color:var(--mute)}.si .btn{min-width:132px}
 .sl{flex:1 1 100%;display:grid;gap:4px;padding:4px 0 6px}.sl .ref{color:var(--text)}
 #sec-orphans{display:grid;gap:12px}#sec-orphans .th{max-width:780px}
-/* review: route on the left, one file on the right */
+/* review: route on the left, the files one after the other on the right */
 .work{flex:1 0 auto;display:grid;grid-template-columns:clamp(204px,19vw,264px) minmax(0,1fr)}
 .side{position:sticky;top:0;align-self:start;max-height:100vh;overflow:auto;padding:22px 10px 24px clamp(8px,1.4vw,20px)}
 .side h2{font-size:15px;padding-left:8px}.side>.ro{padding-left:8px;margin-bottom:10px}
@@ -116,7 +116,9 @@ a{color:var(--link)}
 .sf .nm{font:600 13px/1.4 var(--mono);padding-top:4px;overflow-wrap:anywhere}
 .sf .dir,.sf .facts{font-size:13px;line-height:1.4;color:var(--mute);overflow-wrap:anywhere}
 .sf .facts b{font-weight:600;color:var(--warn)}
-.file{min-width:0;background:var(--panel);border-left:1px solid var(--line)}
+.files{min-width:0;border-left:1px solid var(--line)}
+.file{background:var(--panel)}.file+.file{border-top:1px solid var(--line2);margin-top:20px;box-shadow:0 -1px 0 var(--line)}
+.file:last-child{min-height:100vh} /* so the last file can reach the top too */
 .fhd{position:sticky;top:0;z-index:2;display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;padding:10px max(var(--gut),32px) 10px var(--gut);background:var(--panel);border-bottom:1px solid var(--line)}
 .path{flex:1 1 240px;min-width:0;font:600 16px/1.4 var(--mono);overflow-wrap:anywhere}.path .stat{margin-left:10px}
 .note{display:grid;gap:8px;padding:20px var(--gut);border-bottom:1px solid var(--line)}
@@ -239,5 +241,5 @@ textarea.draft:read-only{opacity:.75}
 .hrm:hover{border-color:var(--del);color:var(--del)}
 .hfacts{display:flex;flex-wrap:wrap;gap:2px 14px;font-size:14px;color:var(--mute)}
 .hl.done h2>a:first-child{color:var(--mute)}
-@media (max-width:680px){.work{grid-template-columns:minmax(0,1fr)}.side{position:static;max-height:none}.file{border-left:0}.hl{grid-template-columns:minmax(0,1fr)}.hst{grid-column:1;grid-row:auto}.verdictp{position:static}}
+@media (max-width:680px){.work{grid-template-columns:minmax(0,1fr)}.side{position:static;max-height:none}.files{border-left:0}.hl{grid-template-columns:minmax(0,1fr)}.hst{grid-column:1;grid-row:auto}.verdictp{position:static}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}

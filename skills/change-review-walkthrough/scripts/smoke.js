@@ -5,17 +5,25 @@
    item, skim group, draft and comment of your own, and fails on any exception or on broken output such as
    "undefined" or a missing section. No dependencies. */
 const fs = require('fs'), vm = require('vm');
+const MODES = ['static', 'served PR', 'served with saved state', 'moved PR', 'served with threads', 'local changes', 'later round', 'expanded context'];
+const only = process.argv[3];  // each mode runs in a process of its own, four at a time, so a large PR stays quick
 const html = fs.readFileSync(process.argv[2], 'utf8');
 const m = html.match(/<script id="data" type="application\/json">([\s\S]*?)<\/script>\s*<script>\n([\s\S]*?)\n<\/script>/);
 if (!m) { console.error('FAIL: could not find the data and app scripts in ' + process.argv[2]); process.exit(1); }
 const base = JSON.parse(m[1].replace(/<\\\//g, '</')), app = m[2];
 let failed = 0;
+/* text the page should never show */
+function broken(h) {
+  const bad = h.replace(/<textarea[\s\S]*?<\/textarea>/g, '').replace(/<[^>]+>/g, ' ').match(/\b(undefined|NaN|Infinity)\b|\[object Object\]/);
+  return bad ? 'shows "' + bad[0] + '"' : '';
+}
 const check = (name, ok, extra) => { if (!ok) { failed++; console.error('FAIL ' + name + (extra ? ': ' + extra : '')); } };
 
 function run(mode, data, extra) {
+  if (mode !== only) return;
   const els = {}, el = id => els[id] || (els[id] = {textContent: id === 'data' ? JSON.stringify(data) : '', innerHTML: '', querySelector: () => null, focus() {}, scrollIntoView() {}});
   const ctx = {
-    console, JSON, Math, Object, Array, Set, String, Number, Promise, Error, isFinite, Infinity,
+    broken, console, JSON, Math, Object, Array, Set, String, Number, Promise, Error, isFinite, Infinity,
     document: {getElementById: el, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, activeElement: null, fonts: null, title: '',
       createElement: () => ({style: {}, select() {}, remove() {}}), body: {appendChild() {}}, execCommand() {}},
     window: {addEventListener() {}, scrollTo() {}, scrollBy() {}, scrollY: 0, isSecureContext: false},
@@ -25,10 +33,12 @@ function run(mode, data, extra) {
   ctx.window.document = ctx.document;
   const probe = `
     const page = () => document.getElementById('root').innerHTML;
-    /* the brief, every file and the send page, as one string */
-    const whole = () => { const was = [S.stage, S.cur]; let h = ''; act('stage', 'brief'); h += page(); FILES.forEach(f => { act('jump', f.id); if (S.collapsed.has(f.id)) act('toggle', f.id); h += page(); }); act('stage', 'send'); h += page(); [S.stage, S.cur] = was; render(); return h; };
+    /* the brief, the review page with every file open, and the send page, as one string */
+    const whole = () => { const was = [S.stage, S.cur]; let h = ''; act('stage', 'brief'); h += page(); S.collapsed.clear(); act('stage', 'review'); h += page(); act('stage', 'send'); h += page(); [S.stage, S.cur] = was; render(); return h; };
     const opening = page(), initial = whole(); const out = []; const ownAtLoad = S.own.map(o => [o.key, !!o.outdated, o.end ? o.end.line : 0]);
-    const step = (a, id) => { try { act(a, id); out.push(page()); } catch (e) { throw new Error(a + ' ' + id + ': ' + e.message); } };
+    /* read each step's output as it comes, and only the current file's: whole() covers the rest without repeating every file on every step */
+    const keep = (h, by) => { const b = broken(h); if (b) out.push('broken: ' + by + ' ' + b); };
+    const step = (a, id) => { try { act(a, id); if (painted) keep(header() + sidebar() + (painted.get(S.cur) || page()), a + ' ' + id); else keep(page(), a + ' ' + id); } catch (e) { throw new Error(a + ' ' + id + ': ' + e.message); } };
     ${extra || ''}
     FILES.forEach(f => { step('jump', f.id); step('toggle', f.id); step('toggle', f.id); });
     FOCUS.forEach(x => step('jump', x.file + ':' + x.line));
@@ -53,19 +63,17 @@ function run(mode, data, extra) {
     FILES.forEach(f => { step('viewed', f.id); step('viewed', f.id); });
     FILES.forEach(f => { if (S.viewed.has(f.id)) step('viewed', f.id); });
     FILES.forEach(f => { step('jump', f.id); step('viewnext', f.id); step('viewed', f.id); });
-    const last = whole();
-    ({opening, first: initial, last, open: open.length, reached: new Set(reached).size, all: out, nav, walked, arrows, withOwn, prevHtml, pay, ownAtLoad, n: {files: FILES.length, cm: CM.length, focus: JUDGE ? 0 : FOCUS.length, judge: JUDGE && JUDGE.length, skim: SKIM.length, asks: asks.every(Boolean), skims: skims.every(Boolean), dirty: SKIM.some(g => g.files.some(f => cmOf(f.id).length || thOf(f).length)), threads: THREADS.length, live: LIVE, local: LOCAL, ownCount, ownRendered, ownLeft: S.own.length, expandable: FILES.some(f => (f.diff || []).length && !isNewOrGone(f))}});`;
+    const last = whole(); act('stage', 'review'); const order = [...page().matchAll(/<section class="file" id="file-([^"]+)"/g)].map(x => x[1]);
+    ({opening, first: initial, last, open: open.length, reached: new Set(reached).size, all: out, nav, walked, arrows, withOwn, prevHtml, pay, ownAtLoad, n: {order, ids: FILES.map(f => f.id), files: FILES.length, cm: CM.length, focus: JUDGE ? 0 : FOCUS.length, judge: JUDGE && JUDGE.length, skim: SKIM.length, asks: asks.every(Boolean), skims: skims.every(Boolean), dirty: SKIM.some(g => g.files.some(f => cmOf(f.id).length || thOf(f).length)), threads: THREADS.length, live: LIVE, local: LOCAL, ownCount, ownRendered, ownLeft: S.own.length, expandable: FILES.some(f => (f.diff || []).length && !isNewOrGone(f))}});`;
   let r;
   try { r = vm.runInNewContext(app + '\n' + probe, ctx, {filename: 'app.js'}); }
   catch (e) { check(mode + ' runs', false, e.message); return; }
   const last = r.last;
-  for (const [i, h] of [r.first, r.last, ...r.all.filter(x => !x.startsWith('reply-'))].entries()) {
-    const text = h.replace(/<textarea[\s\S]*?<\/textarea>/g, '').replace(/<[^>]+>/g, ' ');
-    const bad = text.match(/\b(undefined|NaN|Infinity)\b|\[object Object\]/);
-    if (bad) { check(mode + ' output clean', false, 'step ' + i + ' shows "' + bad[0] + '"'); break; }
-  }
+  const bad = broken(r.first) || broken(r.last) || r.all.find(x => x.startsWith('broken: '));
+  check(mode + ' output clean', !bad, bad);
   const count = (h, s) => (h.match(new RegExp(s, 'g')) || []).length;
   check(mode + ' renders every file', count(last, 'class="file"') === r.n.files, count(last, 'class="file"') + ' of ' + r.n.files);
+  check(mode + ' review shows all files on one page, in order', JSON.stringify(r.n.order) === JSON.stringify(r.n.ids), r.n.order.join(' '));
   check(mode + ' renders every Claude draft', count(last, 'id="cm-f') === r.n.cm, count(last, 'id="cm-f') + ' of ' + r.n.cm);
   check(mode + ' renders focus items', count(last, 'class="fi"') === r.n.focus, count(last, 'class="fi"') + ' of ' + r.n.focus);
   if (r.n.judge !== null) check(mode + ' renders judgment items', count(last, 'class="ji"') === r.n.judge && last.includes('Needs your judgment'), count(last, 'class="ji"') + ' of ' + r.n.judge);
@@ -165,9 +173,18 @@ if (rr && rf) {
 }
 
 const ex = run('expanded context', live(clone()), `
-  FILES.forEach(f => { S.ft[f.id] = {lines: Array.from({length: 3000}, (_, i) => 'line ' + (i + 1))}; (f.diff || []).forEach((h, g) => { step('expand', f.id + '|' + g + '|bot'); step('expand', f.id + '|' + g + '|top'); }); step('expand', f.id + '|' + (f.diff || []).length + '|all'); });
-  out.push(page());`);
+  let kept = false; FILES.forEach(f => { S.ft[f.id] = {lines: Array.from({length: 3000}, (_, i) => 'line ' + (i + 1))}; (f.diff || []).forEach((h, g) => { step('expand', f.id + '|' + g + '|bot'); step('expand', f.id + '|' + g + '|top'); }); step('expand', f.id + '|' + (f.diff || []).length + '|all');
+    if (kept) { delete S.exp[f.id]; delete S.ft[f.id]; } else kept = (f.diff || []).length && !isNewOrGone(f); });  // one file stays expanded
+  keep(page(), 'expanded');`)
 if (ex && ex.n.expandable) check('expand: context rows rendered', (ex.withOwn.match(/class="dr ctx"/g) || []).length > 0);
 
-if (failed) { console.error(failed + ' check(s) failed'); process.exit(1); }
-console.log('smoke ok: 8 modes, every action on ' + base.files.length + ' files, ' + keys.length + ' drafts, ' + (base.judgment || base.focus || []).length + ' judgment items, ' + (base.skim || []).length + ' skim groups, own comments, replies, expand, rounds');
+if (only) process.exit(failed ? 1 : 0);
+const queue = MODES.slice(), next = () => {
+  const mode = queue.shift(); if (!mode) return Promise.resolve();
+  return new Promise(done => require('child_process').spawn(process.execPath, [__filename, process.argv[2], mode], {stdio: 'inherit'})
+    .on('close', code => { if (code) { failed++; console.error('FAIL mode: ' + mode); } done(); })).then(next);
+};
+Promise.all([next(), next(), next(), next()]).then(() => {
+  if (failed) { console.error(failed + ' of ' + MODES.length + ' modes failed'); process.exit(1); }
+  console.log('smoke ok: 8 modes, every action on ' + base.files.length + ' files, ' + keys.length + ' drafts, ' + (base.judgment || base.focus || []).length + ' judgment items, ' + (base.skim || []).length + ' skim groups, own comments, replies, expand, rounds');
+});

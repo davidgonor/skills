@@ -6,7 +6,7 @@ Review a pull request or uncommitted changes in the browser, in three stages:
 2. **Review** goes through the files one at a time in a suggested order. Draft findings and existing review threads sit in the diff under their line. Add each draft to your review, edit it, or skip it.
 3. **Send** lists what goes out and what is still undecided, next to the review summary and your verdict.
 
-Select line numbers to write your own comment. Next draft takes you to the next one you have not decided on, and the arrows on each comment (or `p` and `n`) step through all of them. The page follows your system's dark or light theme. A finding someone else already raised is drafted as a short agreeing reply on their thread. Diffs are syntax-highlighted by file type, offline. [Skill instructions](SKILL.md)
+Scrolling runs on from one file into the next, and the route on the left follows along. Select line numbers to write your own comment. Next draft takes you to the next one you have not decided on, and the arrows on each comment (or `p` and `n`) step through all of them. The page follows your system's dark or light theme. A finding someone else already raised is drafted as a short agreeing reply on their thread. Diffs are syntax-highlighted by file type, offline. [Skill instructions](SKILL.md)
 
 ## Demo
 
@@ -14,7 +14,7 @@ The screenshots show a fictional PR that puts warehouse-local dates on shipping 
 
 ![Brief with the PR description, a question that needs judgment, and the files to skim](../../docs/demo/change-review-walkthrough/brief.png)
 
-![Review of one file, with an existing thread and a draft finding inside the diff](../../docs/demo/change-review-walkthrough/review.png)
+![Review of a file, with an existing thread and a draft finding inside the diff](../../docs/demo/change-review-walkthrough/review.png)
 
 ![Send page with the comments in the review, the summary, and the verdict](../../docs/demo/change-review-walkthrough/send.png)
 
