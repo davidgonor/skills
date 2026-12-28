@@ -2,22 +2,27 @@
 """Usage: serve.py data.json change.diff [--round round.diff] [--port 8765] [--dry-run]
        serve.py data.json change.diff --local <repo> [--round round.diff] [--port 8765]
        serve.py --refresh data.json [--port 8765]
+       serve.py --start [--port 8765]
        serve.py --stop [--port 8765]
 One shared review hub on 127.0.0.1 serves every walkthrough, each at its own /r/<id>/ URL, with an
-index of all of them at /. The first call starts the hub and keeps running; later calls add their
-walkthrough to the running hub, print its URL and exit. Adding the same data.json again replaces
-that walkthrough at the same URL. --refresh re-reads a PR walkthrough's diff, description and threads
-from GitHub (the page offers the same button when the PR moves), keeping every draft and comment: a
-draft whose line no longer exists is marked outdated, never dropped. Remove on the index takes one off the list, and Clear all
-submitted takes every submitted one off; their files stay on disk. --stop stops the hub.
-Your edits, decisions and own comments are saved next to data.json, so a reload loses nothing.
+index of all of them at /. The hub is a process of its own: every command here starts it when it is not
+running, talks to it and exits, so the hub outlives whoever ran the command. It keeps its own copy of each
+walkthrough, with your edits, decisions and comments, in ~/.local/state/change-review-walkthrough/<port>/
+(under $XDG_STATE_HOME when set) and restores them all at the same URLs when it starts again. A hub running
+an older version of this code is restarted. Its log is hub.log in that folder.
+Adding the same data.json again replaces that walkthrough at the same URL and keeps its saved edits.
+--refresh re-reads a PR walkthrough's diff, description and threads from GitHub (the page offers the same
+button when the PR moves), keeping every draft and comment: a draft whose line no longer exists is marked
+outdated, never dropped. Remove on the index deletes the hub's copy of a walkthrough, and Clear all submitted
+deletes every submitted one; the files it was added from are not touched. --start only starts the hub, and
+--stop stops it. --hub runs it in the foreground, for a service manager.
 PR mode (data.json has a GitHub PR url): uses the gh CLI and your gh login (no token in the page)
 to show the PR description and existing threads, expand context, and post the comments you
 approve as one review, plus file comments and thread replies, after a confirm in the page, once.
---dry-run prints instead of posting and keeps its saved state in a separate file.
+--dry-run prints to the hub's log instead of posting and keeps its saved state in a separate file.
 Local mode (--local): expands context from the working tree, and Submit writes feedback.json next
 to data.json, so whoever added the walkthrough can read the feedback and act on it."""
-import copy, html, json, os, pathlib, re, secrets, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+import contextlib, copy, fcntl, hashlib, html, json, os, pathlib, re, secrets, shutil, signal, subprocess, sys, threading, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from render import load, parse_diff, render
@@ -67,6 +72,14 @@ def commits_after(pr, sha):
     return len(oids) - oids.index(sha) - 1 if sha in oids else None
 
 
+def write_file(path, text):
+    """Replaces path in one step, readable by this user only."""
+    tmp = path.with_suffix(".tmp")
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(text)
+    tmp.replace(path)
+
+
 class Review:
     """One walkthrough: its data, diff, saved state and the checks on what it may post."""
 
@@ -88,14 +101,8 @@ class Review:
             self.repo, self.number = m.group(1), m.group(2)
             data["mode"] = "pr"
         self.token = secrets.token_urlsafe(24)
-        self.state_path = pathlib.Path(self.data_path).with_suffix(".dry-state.json" if dry else ".state.json")
         self.feedback_path = pathlib.Path(self.data_path).parent / "feedback.json"
         self.lock = threading.Lock()
-        # What may be posted: Claude's drafts by (path, line), and your own comments on any diff row.
-        self.diff = parse_diff(self.diff_text)
-        self.allowed = {(f["path"], c["line"]) for f in data["files"] for c in f.get("comments", [])}
-        self.paths = {f["path"] for f in data["files"]}
-        self.rows = {p: self.row_index(p) for p in self.paths}
         self.head = "DRYRUN"
         if self.repo:
             r = gh("pr", "view", self.number, "--repo", self.repo, "--json", "headRefOid,body")
@@ -110,8 +117,6 @@ class Review:
                     raise ReviewError(f"PR head is now {self.head[:8]} but the review was made at {reviewed}; re-run the review so lines match")
             self.file_ref = pr["headRefOid"]
             data["threads"] = self.fetch_threads()
-        self.thread_ids = {str(t.get("id")) for t in data.get("threads", [])}
-        self.resolvable = {str(t["id"]): t["node"] for t in data.get("threads", []) if t.get("mine") and t.get("node") and not t.get("resolved")}
         data["post"] = {"token": self.token, "repo": self.repo or "", "number": self.number or "", "dry": dry}
         self.gen, self.maps, self.new_ids, self.watch, self.watch_lock = 0, [], {}, {"at": 0, "res": None}, threading.Lock()
         if self.repo:
@@ -120,7 +125,49 @@ class Review:
         self.data = data
         self.file_cache = {}
         render(data, self.diff_text, self.round_text)  # fail now, not on the first page load
-        self.base_data, self.base_diff, self.base_round = copy.deepcopy(data), self.diff, self.round_text
+        self.base_data, self.base_text, self.base_round = copy.deepcopy(data), self.diff_text, self.round_text
+        self.base_diff = parse_diff(self.base_text)
+        self.derive()
+
+    # Everything a restarted hub needs to serve this walkthrough as it was, without asking GitHub.
+    SAVED = ("data_path", "added", "local_repo", "dry", "repo", "number", "token", "head", "gen", "maps", "new_ids",
+             "data", "diff_text", "round_text", "base_data", "base_text", "base_round")
+
+    @classmethod
+    def restore(cls, folder):
+        """The walkthrough saved in folder. A PR that moved since is served as it was; the page then offers Refresh."""
+        self, saved = cls.__new__(cls), json.loads((folder / "walkthrough.json").read_text())
+        for k in cls.SAVED:
+            setattr(self, k, saved[k])
+        self.feedback_path = pathlib.Path(self.data_path).parent / "feedback.json"
+        self.lock, self.watch_lock = threading.Lock(), threading.Lock()
+        self.watch, self.file_cache = {"at": 0, "res": None}, {}
+        self.base_diff = parse_diff(self.base_text)
+        if self.repo:
+            self.written, self.file_ref = saved["written"], saved["file_ref"]
+        self.derive()
+        self.keep_in(folder)
+        return self
+
+    def keep_in(self, folder):
+        self.folder = folder
+        self.state_path = folder / ("dry-state.json" if self.dry else "state.json")
+
+    def save(self):
+        saved = {k: getattr(self, k) for k in self.SAVED}
+        if self.repo:
+            saved.update(written=self.written, file_ref=self.file_ref)
+        write_file(self.folder / "walkthrough.json", json.dumps(saved, ensure_ascii=False))
+
+    def derive(self):
+        """What may be posted: Claude's drafts by (path, line), and your own comments on any diff row."""
+        files, threads = self.data["files"], self.data.get("threads", [])
+        self.diff = parse_diff(self.diff_text)
+        self.allowed = {(f["path"], c["line"]) for f in files for c in f.get("comments", []) if not c.get("outdated")}
+        self.paths = {f["path"] for f in files if not f.get("gone")}
+        self.rows = {p: self.row_index(p) for p in self.paths}
+        self.thread_ids = {str(t.get("id")) for t in threads}
+        self.resolvable = {str(t["id"]): t["node"] for t in threads if t.get("mine") and t.get("node") and not t.get("resolved")}
 
     def where(self):
         if self.local_repo:
@@ -149,9 +196,7 @@ class Review:
             return {"page": {}, "submitted": None, "posted": []}
 
     def write_state(self, s):
-        tmp = self.state_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(s, ensure_ascii=False, indent=1))
-        tmp.replace(self.state_path)
+        write_file(self.state_path, json.dumps(s, ensure_ascii=False, indent=1))
 
     def fetch_threads(self, strict=False):
         repo, number = self.repo, self.number
@@ -297,16 +342,13 @@ class Review:
                 render(data, text, round_text)  # nothing changes unless the refreshed page renders
             except SystemExit as e:
                 raise ReviewError(f"the refreshed walkthrough does not render: {e}")
-            self.data, self.diff_text, self.diff, self.round_text, self.gen, self.maps = data, text, new, round_text, gen, maps
-            self.allowed = {(f["path"], c["line"]) for f in data["files"] for c in f.get("comments", []) if not c.get("outdated")}
-            self.paths = {f["path"] for f in data["files"] if not f.get("gone")}
-            self.rows = {p: self.row_index(p) for p in self.paths}
-            self.thread_ids = {str(t.get("id")) for t in data["threads"]}
-            self.resolvable = {str(t["id"]): t["node"] for t in data["threads"] if t.get("mine") and t.get("node") and not t.get("resolved")}
+            self.data, self.diff_text, self.round_text, self.gen, self.maps = data, text, round_text, gen, maps
+            self.derive()
             self.file_cache, self.file_ref = {}, head
             if not self.dry:
                 self.head = head
             self.watch = {"at": 0, "res": None}
+            self.save()
 
     def file_lines(self, path):
         """The changed file as it is now: the PR head, or the local working tree."""
@@ -393,6 +435,8 @@ class Review:
         """Returns (http status, response body)."""
         repo, number, head = self.repo, self.number, self.head
         with self.lock:
+            if not self.folder.exists():
+                return 404, {"error": "this walkthrough was removed from the hub"}
             if self.read_state().get("submitted"):
                 return 409, {"error": "a review was already submitted for this walkthrough"}
             if int(req.get("gen") or 0) != self.gen:
@@ -414,7 +458,10 @@ class Review:
                             "comments": [{**c, **{k: v for k, v in src.items() if k in ("source", "title")}}
                                          for c, src in zip(cs, req.get("comments", []))],
                             "file_comments": files, "replies": replies, "round": self.data.get("round", {}).get("label", "Round 1")}
-                self.feedback_path.write_text(json.dumps(feedback, ensure_ascii=False, indent=1))
+                try:
+                    write_file(self.feedback_path, json.dumps(feedback, ensure_ascii=False, indent=1))
+                except OSError as e:  # the session that added it may be gone, and its scratch folder with it
+                    return 500, {"error": f"could not write {self.feedback_path}, where the agent reads your feedback: {e.strerror}. Your review is still saved here"}
                 url = "sent"
                 print(f"Feedback for {self.where()} written to {self.feedback_path}")
             elif self.dry:
@@ -470,22 +517,46 @@ class Review:
 
 
 class Hub:
-    """Every walkthrough the hub serves, by id, in the order they were added."""
+    """Every walkthrough the hub serves, by id, in the order they were added. Each is saved in its own folder."""
 
     def __init__(self, port):
-        self.port, self.token = port, secrets.token_urlsafe(24)
-        self.index_token = secrets.token_urlsafe(24)  # for the index page's own buttons, never for adding or stopping
+        self.port, self.store = port, store_dir(port)
+        known = read_hub_file(port)  # the same tokens as last time, so pages left open keep working
+        self.token = known.get("token") or secrets.token_urlsafe(24)
+        self.index_token = known.get("index_token") or secrets.token_urlsafe(24)  # for the index page's own buttons, never for adding or stopping
         self.reviews, self.lock = {}, threading.Lock()
+
+    def restore(self):
+        found = []
+        for f in self.store.glob("*/walkthrough.json"):
+            try:
+                found.append((f.parent.name, Review.restore(f.parent)))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                print(f"warning: could not restore {f.parent}, left as it is: {e!r}")
+        self.reviews = dict(sorted(found, key=lambda x: x[1].added))
+        print(f"Restored {len(found)} walkthroughs from {self.store}")
 
     def add(self, review):
         with self.lock:
             rid = next((k for k, r in self.reviews.items() if r.data_path == review.data_path), None)
-            if rid is None:
+            old = self.reviews.get(rid)
+            if old is None:
                 base, n = review.slug(), 1
                 rid = base
-                while rid in self.reviews:
+                while rid in self.reviews or (self.store / rid).exists():
                     n += 1
                     rid = f"{base}-{n}"
+            review.added = old.added if old else time.time()
+            if old:
+                review.lock = old.lock  # both write the same saved state
+            with review.lock:
+                review.keep_in(self.store / rid)
+                review.folder.mkdir(mode=0o700, exist_ok=True)
+                # Earlier versions saved your edits next to data.json; carry them over once.
+                before = pathlib.Path(review.data_path).with_suffix(".dry-state.json" if review.dry else ".state.json")
+                if not review.state_path.exists() and before.exists():
+                    write_file(review.state_path, before.read_text())
+                review.save()
             self.reviews[rid] = review
         return rid, f"http://127.0.0.1:{self.port}/r/{rid}/"
 
@@ -494,18 +565,20 @@ class Hub:
             return next((r for r in self.reviews.values() if r.data_path == data_path), None)
 
     def remove(self, rid):
-        """Drops a walkthrough from the hub. Its data, saved drafts and feedback stay on disk."""
+        """Deletes the hub's copy of a walkthrough, with its saved edits. The files it was added from stay."""
         with self.lock:
-            return self.reviews.pop(rid, None) is not None
+            review = self.reviews.get(rid)
+            if not review:
+                return False
+            with review.lock:  # never under a review that is being posted
+                shutil.rmtree(review.folder)
+            del self.reviews[rid]
+            return True
 
     def clear_submitted(self):
         with self.lock:
             items = list(self.reviews.items())
-        gone = [rid for rid, r in items if r.submitted()]
-        with self.lock:
-            for rid in gone:
-                self.reviews.pop(rid, None)
-        return len(gone)
+        return sum(self.remove(rid) for rid, r in items if r.submitted())
 
     def get(self, rid):
         with self.lock:
@@ -588,7 +661,7 @@ const post = (path, body) => fetch(path, {method: 'POST', headers: {'Content-Typ
 document.addEventListener('click', async ev => {
   const b = ev.target.closest('button[data-remove],button[data-clear]');
   if (!b) return;
-  if (b.dataset.open === '1' && !confirm("This review isn't submitted yet. Remove it anyway? Your saved drafts stay on disk.")) return;
+  if (b.dataset.open === '1' && !confirm("This review isn't submitted yet. Remove it anyway? Your drafts and comments on it will be permanently deleted.")) return;
   b.disabled = true;
   const r = await post('clear' in b.dataset ? '/hub/clear-submitted' : '/hub/remove', {id: b.dataset.remove}).catch(() => null);
   if (r && r.ok) return location.reload();
@@ -599,36 +672,34 @@ document.addEventListener('click', async ev => {
 """
 
 
-def hub_file(port):
-    """Where the running hub leaves its port token, readable by this user only."""
-    return pathlib.Path(tempfile.gettempdir()) / f"change-review-walkthrough-{os.getuid()}-{port}.json"
+def store_dir(port):
+    """The hub's own folder: its tokens, its log and one folder per walkthrough. Each port has its own hub."""
+    base = os.environ.get("XDG_STATE_HOME") or pathlib.Path.home() / ".local" / "state"
+    p = pathlib.Path(base) / "change-review-walkthrough" / str(port)
+    p.mkdir(parents=True, exist_ok=True)
+    p.chmod(0o700)
+    return p
 
 
-def write_hub_file(hub):
-    p = hub_file(hub.port)
-    tmp = p.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump({"port": hub.port, "token": hub.token, "pid": os.getpid()}, f)
-    tmp.replace(p)
-
-
-def read_hub_token(port):
-    p = hub_file(port)
+def read_hub_file(port):
+    """The tokens of the hub on this port, running or not."""
     try:
-        if p.stat().st_uid != os.getuid():
-            return None
-        return json.loads(p.read_text()).get("token")
+        return json.loads((store_dir(port) / "hub.json").read_text())
     except (OSError, ValueError):
-        return None
+        return {}
 
 
-def call_hub(port, path, body, token):
+def code_version():
+    here = pathlib.Path(__file__).resolve().parent
+    return hashlib.sha256(b"".join((here / n).read_bytes() for n in ("serve.py", "render.py"))).hexdigest()[:16]
+
+
+def call_hub(port, path, body, timeout=180):
     """POST to a running hub. Returns (status, json) or None when no hub answers on the port."""
     req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode(), method="POST",
-                                 headers={"Content-Type": "application/json", "X-Hub-Token": token or ""})
+                                 headers={"Content-Type": "application/json", "X-Hub-Token": read_hub_file(port).get("token", "")})
     try:
-        with urllib.request.urlopen(req, timeout=180) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, json.loads(r.read() or b"{}")
     except urllib.error.HTTPError as e:
         try:
@@ -639,7 +710,64 @@ def call_hub(port, path, body, token):
         return None
 
 
-def make_handler(hub):
+def stop_hub(port):
+    """Asks the hub to stop and waits until it has. False when no hub of yours is running."""
+    r = call_hub(port, "/hub/stop", {})
+    if not r or r[0] != 200:
+        return False
+    for _ in range(1800):  # it finishes a review that is being posted first
+        try:
+            os.kill(r[1]["pid"], 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.1)
+    sys.exit("The review hub is still finishing a request; try again in a minute.")
+
+
+def ensure_hub(port):
+    """Leaves a hub with this version of the code running on the port, as a process that outlives this one."""
+    store, version = store_dir(port), code_version()
+    with open(store / "start.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # two agents starting at once share one hub
+        r = call_hub(port, "/hub/ping", {}, timeout=10)
+        if r and r[0] == 200:
+            if r[1]["version"] == version:
+                return
+            stop_hub(port)
+        with open(store / "hub.log", "w") as log:
+            # A session of its own, with no terminal, pipe or working directory of the caller's to hold on to.
+            hub = subprocess.Popen([sys.executable, "-u", str(pathlib.Path(__file__).resolve()), "--hub", "--port", str(port)],
+                                   stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=store, start_new_session=True)
+        for _ in range(300):
+            if hub.poll() is not None:
+                sys.exit((store / "hub.log").read_text().strip() or "The review hub stopped as it started.")
+            r = call_hub(port, "/hub/ping", {}, timeout=10)
+            if r and r[0] == 200:
+                return
+            time.sleep(0.1)
+        sys.exit(f"The review hub did not answer; see {store / 'hub.log'}")
+
+
+def run_hub(port):
+    version = code_version()
+    hub = Hub(port)
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(hub, version))
+    except OSError as e:
+        sys.exit(f"Could not listen on port {port}, which something other than your review hub may be using: {e.strerror}")
+    hub.restore()
+    write_file(hub.store / "hub.json", json.dumps({"token": hub.token, "index_token": hub.index_token}))
+    signal.signal(signal.SIGTERM, lambda *a: threading.Thread(target=server.shutdown, daemon=True).start())
+    print(f"Review hub {version} at http://127.0.0.1:{port}/")
+    with contextlib.suppress(KeyboardInterrupt):
+        server.serve_forever()
+    server.server_close()
+    hub.lock.acquire()
+    for r in hub.reviews.values():  # let a review that is being posted finish and be recorded, then take no more
+        r.lock.acquire()
+
+
+def make_handler(hub, version):
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -689,17 +817,22 @@ def make_handler(hub):
             if self.path in ("/hub/remove", "/hub/clear-submitted"):
                 if not secrets.compare_digest(self.headers.get("X-Index-Token", ""), hub.index_token):
                     return self.send(403, {"error": "forbidden"})
-                if self.path == "/hub/clear-submitted":
-                    return self.send(200, {"removed": hub.clear_submitted()})
                 req = self.body()
-                if not isinstance(req, dict) or not hub.remove(str(req.get("id", ""))):
-                    return self.send(404, {"error": "no such walkthrough"})
+                try:
+                    if self.path == "/hub/clear-submitted":
+                        return self.send(200, {"removed": hub.clear_submitted()})
+                    if not isinstance(req, dict) or not hub.remove(str(req.get("id", ""))):
+                        return self.send(404, {"error": "no such walkthrough"})
+                except OSError as e:
+                    return self.send(500, {"error": f"could not delete it: {e}"})
                 return self.send(200, {"removed": 1})
-            if self.path in ("/hub/add", "/hub/stop", "/hub/refresh"):
+            if self.path in ("/hub/add", "/hub/ping", "/hub/stop", "/hub/refresh"):
                 if not secrets.compare_digest(self.headers.get("X-Hub-Token", ""), hub.token):
                     return self.send(403, {"error": "forbidden"})
+                if self.path == "/hub/ping":
+                    return self.send(200, {"version": version})
                 if self.path == "/hub/stop":
-                    self.send(200, {"ok": True})
+                    self.send(200, {"pid": os.getpid()})
                     return threading.Thread(target=self.server.shutdown, daemon=True).start()
                 req = self.body()
                 if self.path == "/hub/refresh":
@@ -756,19 +889,25 @@ def main():
     args = sys.argv[1:]
     opt = lambda name: args[args.index(name) + 1] if name in args else None
     port = int(opt("--port") or 8765)
+    if "--hub" in args:
+        return run_hub(port)
     if "--stop" in args:
-        r = call_hub(port, "/hub/stop", {}, read_hub_token(port))
-        if not r or r[0] != 200:
+        if not stop_hub(port):
             sys.exit(f"No review hub of yours answered on port {port}.")
-        print("Stopped the review hub.")
+        print("Stopped the review hub. Its walkthroughs are saved and return when it starts again.")
+        return
+    if "--start" in args:
+        ensure_hub(port)
+        print(f"The review hub is running at http://127.0.0.1:{port}/")
         return
     if "--refresh" in args:
         pos = [a for i, a in enumerate(args) if not a.startswith("--") and (i == 0 or args[i - 1] != "--port")]
         if len(pos) != 1:
             sys.exit(__doc__)
-        r = call_hub(port, "/hub/refresh", {"data": str(pathlib.Path(pos[0]).resolve())}, read_hub_token(port))
+        ensure_hub(port)
+        r = call_hub(port, "/hub/refresh", {"data": str(pathlib.Path(pos[0]).resolve())})
         if not r:
-            sys.exit(f"No review hub of yours answered on port {port}.")
+            sys.exit(f"The review hub on port {port} did not answer; run the same command again.")
         if r[0] != 200:
             sys.exit(r[1].get("error") or f"the review hub on port {port} refused the refresh ({r[0]})")
         print(f"Refreshed {r[1]['where']} to head {r[1]['head']}; drafts and comments kept.")
@@ -780,40 +919,15 @@ def main():
     req = {"data": str(pathlib.Path(pos[0]).resolve()), "diff": str(pathlib.Path(pos[1]).resolve()),
            "local": str(pathlib.Path(opt("--local")).resolve()) if opt("--local") else None,
            "round": str(pathlib.Path(opt("--round")).resolve()) if opt("--round") else None, "dry": "--dry-run" in args}
-    sys.stdout.reconfigure(line_buffering=True)
-
-    token = read_hub_token(port)
-    if token:
-        r = call_hub(port, "/hub/add", req, token)
-        if r and r[0] == 200:
-            j = r[1]
-            print(f"Added {j['where']} to the running review hub at {j['url']} with {j['threads']} existing threads. "
-                  f"Saved state: {j['state']}. All walkthroughs: http://127.0.0.1:{port}/")
-            return
-        if r:
-            sys.exit(r[1].get("error") or f"the review hub on port {port} refused the walkthrough ({r[0]})")
-
-    hub = Hub(port)
-    try:
-        review = Review(req["data"], req["diff"], req["local"], req["round"], req["dry"])
-    except ReviewError as e:
-        sys.exit(str(e))
-    try:
-        server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(hub))
-    except OSError:
-        sys.exit(f"Port {port} is in use by something other than your review hub; pass --port with a free port")
-    write_hub_file(hub)
-    rid, url = hub.add(review)
-    print(f"Started the review hub at http://127.0.0.1:{port}/ (Ctrl+C or serve.py --stop to stop).")
-    print(f"Serving {review.where()} at {url} with {len(review.data.get('threads', []))} existing threads. Saved state: {review.state_path}")
-    try:
-        server.serve_forever()
-    finally:
-        try:
-            if read_hub_token(port) == hub.token:
-                hub_file(port).unlink()
-        except OSError:
-            pass
+    ensure_hub(port)
+    r = call_hub(port, "/hub/add", req)
+    if not r:
+        sys.exit(f"The review hub on port {port} did not answer; run the same command again.")
+    if r[0] != 200:
+        sys.exit(r[1].get("error") or f"the review hub on port {port} refused the walkthrough ({r[0]})")
+    j = r[1]
+    print(f"Added {j['where']} to the review hub at {j['url']} with {j['threads']} existing threads. "
+          f"Saved state: {j['state']}. All walkthroughs: http://127.0.0.1:{port}/")
 
 
 if __name__ == "__main__":

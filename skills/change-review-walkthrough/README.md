@@ -20,7 +20,11 @@ The screenshots show a fictional PR that puts warehouse-local dates on shipping 
 
 ## Requirements and review actions
 
-The walkthrough uses Git, Python 3, Node.js, and a browser. One local review hub serves every walkthrough at its own URL, with an index of all of them. Remove a walkthrough from the index when you are done with it; `serve.py --stop` stops the hub. GitHub PRs also require an authenticated GitHub CLI (`gh`).
+The walkthrough uses Git, Python 3, Node.js, and a browser. GitHub PRs also require an authenticated GitHub CLI (`gh`).
+
+One local review hub serves every walkthrough at its own URL, with an index of all of them at http://127.0.0.1:8765/. The hub runs on its own, so it keeps going when the agent that started it ends. Walkthroughs, drafts and comments are saved in `~/.local/state/change-review-walkthrough/`. After a reboot, the next walkthrough or `serve.py --start` brings the hub back with all of them. `serve.py --stop` stops it.
+
+Remove on the index permanently deletes the hub's copy of a walkthrough, including your drafts, and asks first when you have not submitted it. Clear all submitted deletes every submitted one. Neither touches your repo, the PR, or the files the agent made.
 
 When a PR gets new commits, a description edit or new comments while its page is open, the page shows a banner at the top with Refresh and Dismiss, and an edge tab in the right margin while the banner is scrolled out of view. Neither moves what you are reading. Refresh reloads the diff, description and threads and keeps every draft, edit and comment of yours: one whose line changed is marked outdated instead of deleted. The summary, file notes and findings stay as written and are labelled with the head they were written at. `serve.py --refresh data.json` does the same from a script or hook.
 
