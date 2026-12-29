@@ -37,12 +37,18 @@ const LANGS = {
   yaml: {...HASH, key: /^(\s*(?:-\s+)*)([\w.\/"'-]+)(\s*:)(?=\s|$)/, kw: W('true false null yes no on off')},
   toml: {...HASH, key: /^(\s*)([\w."'-]+)(\s*=)/, kw: W('true false')},
   lua: {lc: ['--'], ml: [['--[[', ']]', 'c']], q: '"\'', kw: W('and break do else elseif end false for function goto if in local nil not or repeat return then true until while')},
-  dockerfile: {...HASH, ci: 0, kw: W('FROM RUN CMD LABEL EXPOSE ENV ADD COPY ENTRYPOINT VOLUME USER WORKDIR ARG ONBUILD STOPSIGNAL HEALTHCHECK SHELL AS')}
+  dockerfile: {...HASH, ci: 0, kw: W('FROM RUN CMD LABEL EXPOSE ENV ADD COPY ENTRYPOINT VOLUME USER WORKDIR ARG ONBUILD STOPSIGNAL HEALTHCHECK SHELL AS')},
+  /* ci: keywords are case-blind. esc: what escapes a character inside "double quotes"; single quotes have no escape. */
+  ps: {...HASH, ml: [['<#', '#>', 'c'], ['@"', '"@', 's'], ["@'", "'@", 's']], ci: 1, esc: '`', ps: 1, dollar: /^\$(?:\w+(?::\w+)?|\{[^}]*\}|[?$^])/, kw: W('begin break catch class continue data do dynamicparam else elseif end enum exit filter finally for foreach from function hidden if in param process return static switch throw trap try until using while -eq -ne -gt -ge -lt -le -like -notlike -match -notmatch -replace -contains -notcontains -in -notin -is -isnot -as -and -or -not -xor -band -bor -split -join -f')},
+  hcl: {...CL, lc: ['#', '//'], q: '"', dash: 1, kw: W('resource data variable output locals module provider terraform for in if dynamic true false null')},
+  proto: {...CL, caps: 1, kw: W('syntax package import option message enum service rpc returns stream repeated optional required map oneof reserved extend true false'), ty: W('double float int32 int64 uint32 uint64 sint32 sint64 fixed32 fixed64 sfixed32 sfixed64 bool string bytes')},
+  make: {...HASH, dollar: /^\$(?:\([^)]*\)|\{[^}]*\}|[@<^?*$])/, kw: W('include ifeq ifneq ifdef ifndef else endif define endef export override')},
+  md: {md: 1}
 };
 const EXTS = {js: 'js mjs cjs jsx ts tsx mts cts vue svelte', go: 'go', py: 'py pyi', rb: 'rb rake gemspec', sh: 'sh bash zsh ksh', java: 'java scala groovy gradle', kt: 'kt kts', swift: 'swift', cs: 'cs', rs: 'rs',
-  c: 'c h cc cpp cxx hpp hh m mm dart', php: 'php', sql: 'sql', css: 'css scss less', html: 'html htm xml svg xhtml plist', json: 'json jsonc json5 geojson', yaml: 'yml yaml', toml: 'toml ini cfg conf', lua: 'lua'};
+  c: 'c h cc cpp cxx hpp hh m mm dart', ps: 'ps1 psm1 psd1', hcl: 'tf tfvars hcl', proto: 'proto', make: 'mk', md: 'md markdown mdx', php: 'php', sql: 'sql', css: 'css scss less', html: 'html htm xml svg xhtml plist', json: 'json jsonc json5 geojson', yaml: 'yml yaml', toml: 'toml ini cfg conf', lua: 'lua'};
 const EXT_LANG = {}; Object.keys(EXTS).forEach(k => EXTS[k].split(' ').forEach(e => { EXT_LANG[e] = k; }));
-const NAME_LANG = {dockerfile: 'dockerfile', 'jenkinsfile': 'java', 'gemfile': 'rb', 'rakefile': 'rb'};
+const NAME_LANG = {dockerfile: 'dockerfile', 'jenkinsfile': 'java', 'gemfile': 'rb', 'rakefile': 'rb', makefile: 'make', gnumakefile: 'make'};
 const langCache = {};
 function langOf(path) {
   if (path in langCache) return langCache[path];
@@ -52,8 +58,23 @@ function langOf(path) {
   return langCache[path] = k ? LANGS[k] : null;
 }
 const NUM = /^(?:0[xX][\da-fA-F_]+|0[bB][01_]+|\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?)[a-zA-Z%]*/;
+/* Markdown is coloured one line at a time and carries nothing over: a hunk that starts inside a fenced block would otherwise invert the rest. */
+const MD_TOKEN = /(`[^`]+`)|(\[[^\]]*\]\([^)\s]*\))|(\*\*[^*]+\*\*)/g;
+function hlMd(code) {
+  const span = (cls, s) => '<span class="t-' + cls + '">' + esc(s) + '</span>';
+  if (/^\s{0,3}#{1,6}\s/.test(code)) return span('k', code);
+  if (/^\s*(```|~~~|>)/.test(code)) return span('c', code);
+  const m = /^(\s*)([-*+]|\d+\.)(?=\s)/.exec(code);
+  let out = m ? m[1] + span('n', m[2]) : '', at = m ? m[0].length : 0;
+  for (const t of code.slice(at).matchAll(MD_TOKEN)) {
+    const i = (m ? m[0].length : 0) + t.index;
+    out += esc(code.slice(at, i)) + span(t[1] ? 's' : t[2] ? 'f' : 't', t[0]); at = i + t[0].length;
+  }
+  return out + esc(code.slice(at));
+}
 function hl(code, L, st) {
   if (!L || code.length > 2000) return esc(code);
+  if (L.md) return hlMd(code);
   let out = '', plain = '', i = 0;
   const flush = () => { if (plain) { out += esc(plain); plain = ''; } };
   const put = (cls, s) => { flush(); out += '<span class="t-' + cls + '">' + esc(s) + '</span>'; };
@@ -79,7 +100,8 @@ function hl(code, L, st) {
     if (L.lc && L.lc.some(p => code.startsWith(p, i) && (!L.lcWs || i === 0 || /\s/.test(code[i - 1])))) { put('c', code.slice(i)); break; }
     if (L.q && L.q.includes(ch) && !(L.chr && ch === "'" && !/^'(?:\\.[^']*|[^\\'])'/.test(code.slice(i)))) {
       let j = i + 1;
-      while (j < code.length && code[j] !== ch) j += code[j] === '\\' ? 2 : 1;
+      const bs = L.esc ? (ch === '"' ? L.esc : '') : '\\';
+      while (j < code.length && code[j] !== ch) j += code[j] === bs ? 2 : 1;
       if (j >= code.length) {  // no closing quote on this line
         put('s', code.slice(i)); if (L.bt && ch === '`') { st.end = '`'; st.cls = 's'; }
         break;
@@ -95,18 +117,20 @@ function hl(code, L, st) {
     }
     if (L.at && ch === '@') { const m = /^@[\w-]+/.exec(code.slice(i)); if (m) { put('k', m[0]); i += m[0].length; continue; } }
     if (L.hex && ch === '#') { const m = /^#[\da-fA-F]{3,8}\b/.exec(code.slice(i)); if (m) { put('n', m[0]); i += m[0].length; continue; } }
-    if (L.dollar && ch === '$') { const m = /^\$(?:\w+|\{[^}]*\})/.exec(code.slice(i)); if (m) { put('t', m[0]); i += m[0].length; continue; } }
+    if (L.dollar && ch === '$') { const m = (L.dollar.exec ? L.dollar : /^\$(?:\w+|\{[^}]*\})/).exec(code.slice(i)); if (m) { put('t', m[0]); i += m[0].length; continue; } }
+    if (L.ps && ch === '[' && !/[\w)}]/.test(code[i - 1] || '')) { const m = /^\[[A-Za-z_][\w.]*(?:\[\])?\]/.exec(code.slice(i)); if (m) { put('t', m[0]); i += m[0].length; continue; } }  // [string], not $a[i]
     if (/[0-9]/.test(ch) || (ch === '.' && /[0-9]/.test(code[i + 1] || ''))) {
       const m = NUM.exec(code.slice(i + (ch === '.' ? 1 : 0)));
       if (m) { const len = m[0].length + (ch === '.' ? 1 : 0); put('n', code.slice(i, i + len)); i += len; continue; }
     }
-    const idRe = L.dash ? /^-{0,2}[A-Za-z_][\w-]*/ : /^[A-Za-z_$#][\w$]*/;
+    const idRe = L.ps ? /^-?[A-Za-z_][\w-]*/ : L.dash ? /^-{0,2}[A-Za-z_][\w-]*/ : /^[A-Za-z_$#][\w$]*/;
     const m = idRe.exec(code.slice(i));
     if (m && !(ch === '#' && !(L.kw && L.kw.has('#include')))) {
       const w = m[0], k = L.ci ? w.toLowerCase() : w, after = code.slice(i + w.length);
       let cls = '';
       if (L.kw && L.kw.has(k)) cls = 'k';
       else if (L.ty && L.ty.has(w)) cls = 't';
+      else if (L.ps && w.includes('-')) cls = 'f';  // Verb-Noun commands and -Parameters
       else if (L.tag ? /^\s*=/.test(after) : L.dash ? /^\s*:/.test(after) : /^\s*\(/.test(after)) cls = 'f';
       else if (L.caps && /^[A-Z][a-z]/.test(w)) cls = 't';
       if (cls) put(cls, w); else plain += w;
