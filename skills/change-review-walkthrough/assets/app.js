@@ -543,12 +543,11 @@ function skimView() {
     }).join('') + '</ul></section>';
 }
 function briefView() {
-  const long = (D.pr_body || '').length > 900, next = FILES.find(f => !S.viewed.has(f.id) && !ROUTINE.has(f.id)) || FILES.find(f => !S.viewed.has(f.id)) || START;
-  return '<main class="page" id="sec-brief"><section class="hero"><div class="hx"><h1>' + esc(D.title) + '</h1>' +
+  const long = (D.pr_body || '').length > 900;
+  return '<main class="page" id="sec-brief"><section class="hero"><h1>' + esc(D.title) + '</h1>' +
+    '<p class="ro">' + esc(D.source) + ' &middot; ' + plural(FILES.length, 'file') + ', ' + plural(T.add, 'line') + ' added, ' + T.del + ' removed</p>' +
     (ROUND && ROUND.note ? '<p><b>' + esc(ROUND.label) + '</b>: ' + esc(ROUND.note) + '</p>' : '') +
-    (D.pr_body ? '<h2 class="dh">PR description</h2><div class="md bdesc' + (long && !S.descAll ? ' clamp' : '') + '">' + md(D.pr_body) + '</div>' + (long ? btn('descall', '', 'txt', S.descAll ? 'Show less' : 'Show the whole description', 'descall') : '') : '') + '</div>' +
-    '<div class="hs">' + btn('jump', next.id, 'btn pri big', (S.viewed.size ? 'Continue with ' : 'Start with ') + esc(base(next.path)), 'start') +
-    '<p class="ro">' + esc(D.source) + '</p><p class="ro">' + plural(FILES.length, 'file') + ', ' + plural(T.add, 'line') + ' added, ' + T.del + ' removed</p></div></section>' +
+    (D.pr_body ? '<h2 class="dh">PR description</h2><div class="md bdesc' + (long && !S.descAll ? ' clamp' : '') + '">' + md(D.pr_body) + '</div>' + (long ? btn('descall', '', 'txt', S.descAll ? 'Show less' : 'Show the whole description', 'descall') : '') : '') + '</section>' +
     (JUDGE ? judgeView() : focusView()) + skimView() + orphanView() + '</main>';
 }
 

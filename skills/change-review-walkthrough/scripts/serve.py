@@ -36,12 +36,24 @@ def gh(*a, stdin=None):
     return subprocess.run(["gh", *a], input=stdin, capture_output=True, text=True, timeout=60)
 
 
+# a fenced block (an unclosed one runs to the end), or an inline span that stays within its paragraph
+CODE = re.compile(r"^[ \t]*(```|~~~)[^\n]*(?:\n.*?)??(?:^[ \t]*\1[ \t]*$|\Z)|(?<!`)(`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)\2(?!`)", re.M | re.S)
+
+
 def plain(body):
-    """Bot comments carry HTML and collapsed <details> blocks; keep the markdown text only."""
-    body = re.sub(r"<details>.*?</details>", "", body or "", flags=re.S | re.I)
+    """Bot comments carry HTML and collapsed <details> blocks; keep the markdown text only. Code is kept as written."""
+    code = []
+
+    def hold(m):
+        code.append(m[0])
+        return f"\0{len(code) - 1}\0"
+
+    body = CODE.sub(hold, (body or "").replace("\r", "").replace("\0", ""))
+    body = re.sub(r"<details>.*?</details>", "", body, flags=re.S | re.I)
     body = re.sub(r"<br\s*/?>", "\n", body, flags=re.I)
     body = html.unescape(re.sub(r"<[^>]+>", "", body))
-    return re.sub(r"\n{3,}", "\n\n", body).strip()
+    body = re.sub(r"\n{3,}", "\n\n", body).strip()
+    return re.sub("\0(\\d+)\0", lambda m: code[int(m[1])], body)
 
 
 def line_map(old_hunks, new_hunks):
