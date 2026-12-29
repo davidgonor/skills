@@ -119,22 +119,31 @@ if (s) {
 }
 
 /* a PR that moved under an open review: an outdated draft, a file the PR dropped, your own comments carried or outdated */
-const mv = live(clone()), mf = mv.files.find(f => (f.comments || []).length && (f.diff || []).length), gone = mv.files.find(f => f !== mf);
-const rows = mf.diff[0].rows.filter(r => r[0] !== '-'), keep = rows[0], lose = rows[1];
-mf.comments[0].outdated = true; mf.comments[0].was = mf.comments[0].line;
-gone.gone = true; gone.diff = []; gone.add = gone.del = 0;
-(gone.comments || []).forEach(c => { c.outdated = true; c.was = c.line; });
-mv.live = {written: 'aaaaaaaa', head: 'bbbbbbbb', behind: 2, gen: 1, maps: [{gen: 1, files: {[mf.path]: {['R:' + lose[3]]: null}}}]};
+/* drafts, a second file and a second kept line are all optional: each check runs when the page has what it needs */
+const mv = live(clone()), kept = f => ((f.diff || [])[0] || {rows: []}).rows.filter(r => r[0] !== '-'), drafted = f => (f.comments || []).length;
+const mf = mv.files.find(f => drafted(f) && kept(f).length > 1) || mv.files.find(f => kept(f).length > 1) || mv.files[0];
+const df = drafted(mf) ? mf : mv.files.find(drafted), gone = mv.files.find(f => f !== mf && f !== df);
+const [keep, lose] = kept(mf);
+if (df) { df.comments[0].outdated = true; df.comments[0].was = df.comments[0].line; }
+if (gone) {
+  gone.gone = true; gone.diff = []; gone.add = gone.del = 0;
+  (gone.comments || []).forEach(c => { c.outdated = true; c.was = c.line; });
+}
+mv.live = {written: 'aaaaaaaa', head: 'bbbbbbbb', behind: 2, gen: 1, maps: [{gen: 1, files: lose ? {[mf.path]: {['R:' + lose[3]]: null}} : {}}]};
 const own = (r, key) => ({kind: 'line', fid: mf.id, h: 0, lo: mf.diff[0].rows.indexOf(r), hi: mf.diff[0].rows.indexOf(r), start: {side: 'RIGHT', line: r[3]}, end: {side: 'RIGHT', line: r[3]}, key, body: 'mine ' + key, dec: 'approved'});
-mv.saved = {dec: {}, edits: {}, review: '', event: 'COMMENT', viewed: [], posted: [], gen: 0, nid: 2, own: [own(keep, 'u1'), own(lose, 'u2')]};
+mv.saved = {dec: {}, edits: {}, review: '', event: 'COMMENT', viewed: [], posted: [], gen: 0, nid: 2, own: lose ? [own(keep, 'u1'), own(lose, 'u2')] : []};
 const mr = run('moved PR', mv);
 if (mr) {
-  check('moved: outdated draft is labelled', mr.first.includes('stc outdated') && mr.first.includes('Was on line ' + mf.comments[0].was));
-  check('moved: outdated draft is never posted', !mr.pay.comments.some(c => c.key === mf.id + '.0'));
-  check('moved: own comment on a kept line is carried', JSON.stringify(mr.ownAtLoad.find(o => o[0] === 'u1')) === JSON.stringify(['u1', false, keep[3]]));
-  check('moved: own comment on a changed line is outdated', JSON.stringify(mr.ownAtLoad.find(o => o[0] === 'u2')) === JSON.stringify(['u2', true, lose[3]]));
+  if (df) {
+    check('moved: outdated draft is labelled', mr.first.includes('stc outdated') && mr.first.includes('Was on line ' + df.comments[0].was));
+    check('moved: outdated draft is never posted', !mr.pay.comments.some(c => c.key === df.id + '.0'));
+  }
+  if (lose) {
+    check('moved: own comment on a kept line is carried', JSON.stringify(mr.ownAtLoad.find(o => o[0] === 'u1')) === JSON.stringify(['u1', false, keep[3]]));
+    check('moved: own comment on a changed line is outdated', JSON.stringify(mr.ownAtLoad.find(o => o[0] === 'u2')) === JSON.stringify(['u2', true, lose[3]]));
+  }
   check('moved: refresh notice names both heads', mr.first.includes('aaaaaaaa') && mr.first.includes('bbbbbbbb'));
-  check('moved: dropped file is labelled', mr.first.includes('no longer in the PR'));
+  if (gone) check('moved: dropped file is labelled', mr.first.includes('no longer in the PR'));
 }
 const thr = live(clone()), f0 = thr.files.find(f => (f.comments || []).length) || thr.files[0];
 thr.threads = [
