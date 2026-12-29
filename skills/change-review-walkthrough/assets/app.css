@@ -1,3 +1,4 @@
+html{overflow-anchor:none} /* render() keeps your place itself; the browser anchoring as well would move it twice */
 *{box-sizing:border-box}
 :root{color-scheme:light dark;
 --bg:#f4f5f7;--panel:#fff;--ink:#15181e;--text:#2f353e;--mute:#565d69;--line:#dfe2e7;--line2:#c3c8d0;--line3:#8a92a0;
@@ -156,7 +157,7 @@ a{color:var(--link)}
 .talk,.fcm,.loose{display:grid;gap:12px;background:var(--bg);font:15px/1.5 var(--sans)}
 .talk{padding:14px max(var(--gut),32px) 16px clamp(24px,calc(20vw - 140px),132px);border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
 .fcm,.loose{padding:16px max(var(--gut),32px) 16px var(--gut);border-bottom:1px solid var(--line)}
-.cm,.th{min-width:0;max-width:780px;display:grid;gap:10px;padding:14px 18px 16px;background:var(--panel);border:1px solid var(--line2);border-radius:10px;scroll-margin:90px 0}
+.cm,.th{min-width:0;max-width:780px;display:grid;grid-template-columns:minmax(0,1fr);gap:10px;padding:14px 18px 16px;background:var(--panel);border:1px solid var(--line2);border-radius:10px;scroll-margin:90px 0}
 .cm.draft{border-color:var(--line3)}.cm.approved,.cm.posted{border-color:var(--edge)}
 .cm.own{background:var(--own);border-color:transparent}
 .cm.dismissed .ct,.cm.dismissed .cbody{color:var(--mute)}
@@ -175,7 +176,7 @@ a{color:var(--link)}
 .cbody{color:var(--text);overflow-wrap:anywhere}
 textarea.draft{width:100%;display:block;resize:vertical;field-sizing:content;min-height:5.5em;padding:12px;border:1px solid var(--line3);border-radius:8px;background:var(--panel);color:var(--ink);font:15px/1.5 var(--sans)}
 textarea.draft:read-only{opacity:.75}
-.thl{display:grid;gap:14px}.thl.clamp{max-height:16em}
+.thl{display:grid;grid-template-columns:minmax(0,1fr);gap:14px}.thl.clamp{max-height:16em}
 .thc{display:grid;grid-template-columns:32px minmax(0,1fr);gap:12px}
 .av{width:32px;height:32px;border-radius:50%;background:var(--line);font-size:14px;line-height:32px;font-weight:700;text-align:center}
 .tha .mute{margin-left:6px;font-size:14px}.thb{color:var(--text);overflow-wrap:anywhere}
@@ -212,7 +213,7 @@ textarea.draft:read-only{opacity:.75}
 .md .mdtbl{overflow-x:auto;margin:0 0 .6em}.md table{border-collapse:collapse;font-size:.93em}
 .md th,.md td{border:1px solid var(--line2);padding:4px 10px;text-align:left}.md th{background:var(--bg)}
 .mdcode{margin:0 0 .6em;border:1px solid var(--line2);border-radius:6px;overflow:auto}
-.mdcode pre{margin:0;padding:8px 12px;font-size:13px}.mdcode code{background:none;padding:0}
+.mdcode pre{margin:0;padding:8px 12px;font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere}.mdcode code{background:none;padding:0}
 .mdsl{font-size:13px;font-weight:600;padding:3px 12px;background:var(--addbg);color:var(--add)}
 /* the PR-moved tab: pinned in the right margin (every page keeps 32px free there), so nothing shifts and no control is covered */
 .nE{position:fixed;right:0;top:42%;z-index:50;display:flex;align-items:flex-start;gap:6px}.nE[hidden],.nE.dup{display:none}

@@ -180,7 +180,7 @@ if (SAVED) {
   if (typeof SAVED.review === 'string') S.review = SAVED.review;
   if (SAVED.event && EVENTS.some(e => e[0] === SAVED.event)) S.event = SAVED.event;
   Object.assign(S.res, SAVED.res || {}); S.ready = !!SAVED.ready; S.own = Array.isArray(SAVED.own) ? SAVED.own.filter(o => o && o.key && (byId[o.fid] || o.kind === 'reply')) : []; S.nid = SAVED.nid || S.own.length;
-  (SAVED.viewed || []).forEach(id => { if (byId[id]) S.viewed.add(id); });
+  (SAVED.viewed || []).forEach(id => { if (byId[id]) { S.viewed.add(id); S.collapsed.add(id); } });
   S.reviewUrl = SAVED.reviewUrl || '';
   (SAVED.posted || []).forEach(k => { S.posted[k] = S.reviewUrl || 'posted'; });
 }
@@ -744,11 +744,11 @@ function fileAfter(f) {
 }
 function fileView(f) {
   const col = S.collapsed.has(f.id), v = S.viewed.has(f.id), after = fileAfter(f);
-  return '<section class="file" id="file-' + f.id + '" aria-label="' + esc(f.path) + '"><div class="fhd"><h2 class="path">' + esc(f.path) + ' ' + stat(f) + '</h2>' +
+  return '<section class="file" id="file-' + f.id + '" aria-label="' + esc(f.path) + '"><div class="fhd">' +
+    btn('toggle', f.id, 'chev', col ? '&#9656;' : '&#9662;', 'tog-' + f.id, 'aria-label="' + (col ? 'Expand ' : 'Compress ') + esc(base(f.path)) + '" aria-expanded="' + !col + '"') + '<h2 class="path">' + esc(f.path) + ' ' + stat(f) + '</h2>' +
     (f.generated ? '<span class="chip">generated</span>' : '') + goneBadge(f) + roundBadge(f) + (S.reviewUrl ? '' : btn('ownfile', f.id, 'txt', 'Comment on file', 'of-' + f.id)) +
-    btn('viewed', f.id, 'tog' + (v ? ' on' : ''), '<i class="bx" aria-hidden="true"></i>Viewed', 'viewed-' + f.id, 'aria-pressed="' + v + '"') + nextButton(f) + '</div>' + note(f) +
-    (col ? '<div class="gen"><p>Generated file, hidden by default.</p>' + btn('toggle', f.id, 'btn', 'Show the diff', 'tog-' + f.id) + '</div>' : diffView(f)) +
-    '<div class="fend">' + (after ? btn('viewnext', f.id, 'btn', 'Mark viewed and open ' + esc(base(after.path)), 'viewnext-' + f.id) : btn('viewnext', f.id, 'btn', 'Mark viewed and choose your verdict', 'viewnext-' + f.id)) + '</div></section>';
+    btn('viewed', f.id, 'tog' + (v ? ' on' : ''), '<i class="bx" aria-hidden="true"></i>Viewed', 'viewed-' + f.id, 'aria-pressed="' + v + '"') + nextButton(f) + '</div>' + (col ? '' : note(f) + diffView(f) +
+    '<div class="fend">' + (after ? btn('viewnext', f.id, 'btn', 'Mark viewed and open ' + esc(base(after.path)), 'viewnext-' + f.id) : btn('viewnext', f.id, 'btn', 'Mark viewed and choose your verdict', 'viewnext-' + f.id)) + '</div>') + '</section>';
 }
 
 function orphanView() {
@@ -791,6 +791,13 @@ let scrollTo = null, focusNext = '';
 /* where the current file starts; the first one keeps the page header in view */
 const fileTop = () => { const f = shownFiles()[0]; return f && f.id !== S.cur ? 'file-' + S.cur : 'top'; };
 function fixCur() { if (S.onlyRound && !inRound(byId[S.cur])) S.cur = (FILES.find(inRound) || START).id; }
+/* marking a file viewed compresses it, unmarking expands it; you can still toggle it either way */
+function setViewed(id, on) { S.viewed[on ? 'add' : 'delete'](id); S.collapsed[on ? 'add' : 'delete'](id); }
+/* compressing a file from its stuck header would leave you somewhere further down, so go back to where the file starts */
+function keepFile(id) {
+  const el = S.stage === 'review' && S.collapsed.has(id) && document.getElementById('file-' + id);
+  if (el && el.getBoundingClientRect && el.getBoundingClientRect().top < 0) { S.cur = id; scrollTo = 'file-' + id; }
+}
 function act(a, id) {
   if (a === 'jump') {
     const [fid, line, cm] = id.split(':');
@@ -814,14 +821,14 @@ function act(a, id) {
   else if (a === 'skimshow') { S.sk[id] = !S.sk[id]; }
   else if (a === 'skimview') {
     const g = SKIM[+id], done = g.files.every(f => S.viewed.has(f.id));
-    g.files.forEach(f => done ? S.viewed.delete(f.id) : S.viewed.add(f.id));
+    g.files.forEach(f => setViewed(f.id, !done));
     S.status = plural(g.files.length, 'file') + (done ? ' not viewed, ' : ' viewed, ') + S.viewed.size + ' of ' + FILES.length;
   }
   else if (a === 'descall') { S.descAll = !S.descAll; }
-  else if (a === 'toggle') { S.collapsed.has(id) ? S.collapsed.delete(id) : S.collapsed.add(id); }
-  else if (a === 'viewed') { S.viewed.has(id) ? S.viewed.delete(id) : S.viewed.add(id); S.status = base(byId[id].path) + (S.viewed.has(id) ? ' viewed, ' : ' not viewed, ') + S.viewed.size + ' of ' + FILES.length; }
+  else if (a === 'toggle') { S.collapsed.has(id) ? S.collapsed.delete(id) : S.collapsed.add(id); keepFile(id); }
+  else if (a === 'viewed') { setViewed(id, !S.viewed.has(id)); keepFile(id); S.status = base(byId[id].path) + (S.viewed.has(id) ? ' viewed, ' : ' not viewed, ') + S.viewed.size + ' of ' + FILES.length; }
   else if (a === 'viewnext') {
-    S.viewed.add(id);
+    setViewed(id, true);
     const n = fileAfter(byId[id]);
     if (n) { S.cur = n.id; scrollTo = 'file-' + n.id; S.status = 'Showing ' + base(n.path); } else { S.stage = 'send'; scrollTo = 'top'; }
   }
@@ -833,7 +840,7 @@ function act(a, id) {
     const o = addOwn({kind: 'line', fid, h: hi, lo, hi: up, start: sideOf(rows[lo]), end: sideOf(rows[up])});
     S.status = 'New comment on ' + base(byId[fid].path) + ', ' + ownLabel(o).toLowerCase();
   }
-  else if (a === 'ownfile') { addOwn({kind: 'file', fid: id}); S.status = 'New comment on the whole file'; }
+  else if (a === 'ownfile') { S.collapsed.delete(id); addOwn({kind: 'file', fid: id}); S.status = 'New comment on the whole file'; }
   else if (a === 'reply') { const t = THREADS.find(x => String(x.id) === String(id)), f = t && FILES.find(x => x.path === t.path); if (t) { addOwn({kind: 'reply', thread: t.id, fid: f ? f.id : '', path: t.path}); S.status = 'New reply'; } }
   else if (a === 'ownapprove' || a === 'ownunapprove') { const o = ownByKey(id); if (o) o.dec = a === 'ownapprove' ? 'approved' : 'draft'; }
   else if (a === 'owndel') { const o = ownByKey(id); if (o && (!o.body.trim() || confirm('Delete this comment?'))) { S.own = S.own.filter(x => x !== o); S.status = 'Comment deleted'; } }
