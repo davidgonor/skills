@@ -11,18 +11,19 @@ walkthrough, with your edits, decisions and comments, in ~/.local/state/change-r
 (under $XDG_STATE_HOME when set) and restores them all at the same URLs when it starts again. A hub running
 an older version of this code is restarted. Its log is hub.log in that folder.
 Adding the same data.json again replaces that walkthrough at the same URL and keeps its saved edits.
---refresh re-reads a PR walkthrough's diff, description and threads from GitHub (the page offers the same
-button when the PR moves), keeping every draft and comment: a draft whose line no longer exists is marked
+--refresh re-reads a PR walkthrough's diff, description, threads and comments from GitHub (the page offers
+the same button when the PR changes), keeping every draft and comment: a draft whose line no longer exists is marked
 outdated, never dropped. Remove on the index deletes the hub's copy of a walkthrough, and Clear all submitted
 deletes every submitted one; the files it was added from are not touched. --start only starts the hub, and
 --stop stops it. --hub runs it in the foreground, for a service manager.
 PR mode (data.json has a GitHub PR url): uses the gh CLI and your gh login (no token in the page)
-to show the PR description and existing threads, expand context, and post the comments you
+to show the PR description, existing comments and your review of it,  expand context, and post the comments you
 approve as one review, plus file comments and thread replies, after a confirm in the page, once.
 --dry-run prints to the hub's log instead of posting and keeps its saved state in a separate file.
 Local mode (--local): expands context from the working tree, and Submit writes feedback.json next
 to data.json, so whoever added the walkthrough can read the feedback and act on it."""
 import contextlib, copy, fcntl, hashlib, html, json, os, pathlib, re, secrets, shutil, signal, subprocess, sys, threading, time, urllib.error, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from render import load, parse_diff, render
@@ -84,6 +85,33 @@ def commits_after(pr, sha):
     return len(oids) - oids.index(sha) - 1 if sha in oids else None
 
 
+def who(x):
+    return (x.get("author") or {}).get("login", "?")
+
+
+def conversation(pr):
+    """The PR's comments that sit on no line: conversation comments and review summaries, oldest first."""
+    out = [{"id": str(x["id"]), "author": who(x), "at": (x.get(when) or "")[:10], "body": plain(x.get("body")), "url": x.get("url") or ""}
+           for key, when in (("comments", "createdAt"), ("reviews", "submittedAt")) for x in sorted(pr.get(key, []), key=lambda x: x.get(when) or "")
+           if x.get("state") != "PENDING"]
+    return sorted((c for c in out if c["body"]), key=lambda c: c["at"])
+
+
+def github_state(pr, me):
+    """Where the PR and your own review of it stand. A later plain comment does not undo an approval or a change request."""
+    mine = sorted((r for r in pr.get("reviews", []) if who(r) == me and r["state"] != "PENDING"), key=lambda r: r.get("submittedAt") or "")
+    last = ([r for r in mine if r["state"] != "COMMENTED"] or mine or [None])[-1]
+    verdict = last["state"] if last and last["state"] != "DISMISSED" else ""
+    state, parts = pr.get("state", "OPEN"), []
+    if verdict:
+        text = {"APPROVED": "Approved", "CHANGES_REQUESTED": "Changes requested", "COMMENTED": "Commented"}[verdict]
+        older = ((last.get("commit") or {}).get("oid") or pr["headRefOid"]) != pr["headRefOid"]
+        parts.append(f"{text} on GitHub {(last.get('submittedAt') or '')[:10]}" + (", before the latest commits" if older else ""))
+    if state != "OPEN":
+        parts.append("PR " + state.lower())
+    return {"label": ". ".join(parts), "done": verdict in ("APPROVED", "CHANGES_REQUESTED") or state != "OPEN"}
+
+
 def write_file(path, text):
     """Replaces path in one step, readable by this user only."""
     tmp = path.with_suffix(".tmp")
@@ -94,6 +122,20 @@ def write_file(path, text):
 
 class Review:
     """One walkthrough: its data, diff, saved state and the checks on what it may post."""
+
+    replaced = False  # set once the same data.json is added again; this copy then saves nothing
+    login = ""
+
+    def me(self):
+        if not self.login:
+            r = gh("api", "user", "--jq", ".login")
+            self.login = "" if r.returncode else r.stdout.strip()
+        return self.login
+
+    def github(self, pr):
+        """github_state, or what was last known when gh cannot say who you are."""
+        me = self.me()
+        return github_state(pr, me) if me else self.data.get("gh")
 
     def __init__(self, data_path, diff_path, local_repo=None, round_path=None, dry=False):
         self.data_path = str(pathlib.Path(data_path).resolve())
@@ -117,10 +159,9 @@ class Review:
         self.lock = threading.Lock()
         self.head = "DRYRUN"
         if self.repo:
-            r = gh("pr", "view", self.number, "--repo", self.repo, "--json", "headRefOid,body")
-            if r.returncode:
-                raise ReviewError("gh could not read the PR: " + r.stderr.strip())
-            pr = json.loads(r.stdout)
+            pr = self.view_pr()
+            me = self.me()
+            data["gh"], data["conversation"] = github_state(pr, me) if me else None, conversation(pr)
             data["pr_body"] = plain(pr.get("body") or "")
             reviewed = data.get("review", {}).get("head", "")
             if not dry:
@@ -227,8 +268,7 @@ class Review:
             t["comments"].append({"id": c["id"], "author": (c.get("user") or {}).get("login", "?"), "at": c["created_at"][:10],
                                   "body": plain(c["body"]), "url": c["html_url"]})
         out = list(roots.values())
-        me = gh("api", "user", "--jq", ".login")
-        me = me.stdout.strip() if not me.returncode else ""
+        me = self.me()
         nodes, cursor = {}, None
         q = "query($o:String!,$n:String!,$p:Int!,$c:String){repository(owner:$o,name:$n){pullRequest(number:$p){reviewThreads(first:100,after:$c){pageInfo{hasNextPage endCursor} nodes{id isResolved comments(first:1){nodes{databaseId}}}}}}}"
         owner, name = repo.split("/")
@@ -255,7 +295,7 @@ class Review:
         return out
 
     def view_pr(self):
-        r = gh("pr", "view", self.number, "--repo", self.repo, "--json", "headRefOid,body,commits")
+        r = gh("pr", "view", self.number, "--repo", self.repo, "--json", "headRefOid,body,commits,state,reviews,comments")
         if r.returncode:
             raise ReviewError("gh could not read the PR: " + r.stderr.strip())
         return json.loads(r.stdout)
@@ -269,12 +309,19 @@ class Review:
                 return self.watch["res"]
             pr = self.view_pr()
             moved = pr["headRefOid"] != self.file_ref
+            state = self.github(pr)
+            with self.lock:  # your review and the PR's state show at once; everything else waits for Refresh
+                if state != self.data.get("gh") and not self.replaced and self.folder.exists():
+                    self.data["gh"] = state
+                    self.save()
+            seen = {c["id"] for c in self.data.get("conversation", [])}
+            talk = len({c["id"] for c in conversation(pr)} - seen)
             known = {c.get("id") for t in self.data.get("threads", []) for c in t["comments"]}
             r = gh("api", "--paginate", "--slurp", f"repos/{self.repo}/pulls/{self.number}/comments?per_page=100")
             fresh = 0 if r.returncode else len({c["id"] for page in json.loads(r.stdout) for c in page} - known)
             body = plain(pr.get("body") or "") != self.data.get("pr_body", "")
             res = {"gen": self.gen, "head": pr["headRefOid"][:8], "moved": moved, "behind": commits_after(pr, self.file_ref) if moved else 0,
-                   "body": body, "comments": fresh, "changed": moved or body or fresh > 0}
+                   "body": body, "comments": fresh + talk, "changed": moved or body or fresh + talk > 0, "gh": state}
             self.watch = {"at": time.monotonic(), "res": res}
             return res
 
@@ -302,6 +349,7 @@ class Review:
                 raise ReviewError("the PR diff is now empty")
             data = copy.deepcopy(self.base_data)
             data["threads"], data["pr_body"] = self.fetch_threads(strict=True), plain(pr.get("body") or "")
+            data["gh"], data["conversation"] = self.github(pr), conversation(pr)
             known = {f["path"] for f in data["files"]}
             anchor = {p: line_map(self.base_diff.get(p, []), new.get(p, [])) for p in known}
             thread_ids = {str(t.get("id")) for t in data["threads"]}
@@ -561,6 +609,7 @@ class Hub:
             review.added = old.added if old else time.time()
             if old:
                 review.lock = old.lock  # both write the same saved state
+                old.replaced = True
             with review.lock:
                 review.keep_in(self.store / rid)
                 review.folder.mkdir(mode=0o700, exist_ok=True)
@@ -592,6 +641,22 @@ class Hub:
             items = list(self.reviews.items())
         return sum(self.remove(rid) for rid, r in items if r.submitted())
 
+    def sync(self):
+        """Reads GitHub for every PR walkthrough not submitted here. True when what the index shows changed."""
+        with self.lock:
+            reviews = [r for r in self.reviews.values() if r.repo and not r.submitted()]
+
+        def changed(r):
+            before = r.data.get("gh")
+            try:
+                r.status()
+            except (ReviewError, OSError, ValueError, subprocess.SubprocessError) as e:
+                print(f"warning: could not check {r.where()}: {e}")
+            return r.data.get("gh") != before
+
+        with ThreadPoolExecutor(8) as pool:
+            return any(list(pool.map(changed, reviews)))
+
     def get(self, rid):
         with self.lock:
             return self.reviews.get(rid)
@@ -600,10 +665,13 @@ class Hub:
         with self.lock:
             items = list(self.reviews.items())
         esc = html.escape
-        rows, done_count = [], 0
+        rows, done_count, submitted_count = [], 0, 0
         for rid, r in reversed(items):
             d, done = r.data, r.submitted()
-            done_count += bool(done)
+            on_gh = d.get("gh") or {}
+            finished = bool(done) or bool(on_gh.get("done"))
+            done_count += finished
+            submitted_count += bool(done)
             rowsets = [row for hunks in r.diff.values() for h in hunks for row in h["rows"]]
             add, dele = sum(x[0] == "+" for x in rowsets), sum(x[0] == "-" for x in rowsets)
             sevs = {}
@@ -622,22 +690,22 @@ class Hub:
                 ref = f' <a class="prlink" href="{esc(d.get("url", ""))}" target="_blank" rel="noopener">{esc(d.get("ref") or r.where())}</a>'
                 src = f"{d.get('source') or r.where()}." + (" Dry run: nothing reaches GitHub." if r.dry else "")
             if not done:
-                state = '<span class="stc">Open</span>'
+                state = f'<span class="stc{" posted" if finished else ""}">{esc(on_gh.get("label") or "Open")}</span>'
             elif str(done).startswith("http"):
                 state = f'<a class="stc posted" href="{esc(done)}" target="_blank" rel="noopener">Posted</a>'
             else:
                 state = f'<span class="stc posted">{"Sent" if r.local_repo else "Dry run" if r.dry else "Posted"}</span>'
-            rows.append(f'<li class="hl{" done" if done else ""}"><h2><a href="/r/{esc(rid)}/">{esc(d.get("title") or rid)}</a>{ref}</h2>'
+            rows.append(f'<li class="hl{" done" if finished else ""}"><h2><a href="/r/{esc(rid)}/">{esc(d.get("title") or rid)}</a>{ref}</h2>'
                         f'<div class="hst">{state}<button type="button" class="hrm" data-remove="{esc(rid)}" data-open="{0 if done else 1}" '
                         f'aria-label="Remove {esc(d.get("title") or rid)} from this list">Remove</button></div>'
                         f'<p class="src">{esc(src)}{" <b>" + esc(rnd) + "</b>" if rnd else ""}</p>'
                         f'<p class="hfacts"><span class="stat"><span class="a">+{add}</span> <span class="d">-{dele}</span></span>'
                         f'<span>{esc(facts)}</span>{chips}</p></li>')
         total = len(items)
-        clear = '<button type="button" class="hrm" data-clear>Clear all submitted</button>' if done_count else ""
+        clear = '<button type="button" class="hrm" data-clear>Clear all submitted</button>' if submitted_count else ""
         prog = (f'<div class="prog"><div class="meter" role="progressbar" aria-valuemin="0" aria-valuemax="{total}" aria-valuenow="{done_count}" '
-                f'aria-label="Walkthroughs submitted"><span style="width:{done_count / total * 100:.0f}%"></span></div>'
-                f'<span>{done_count} of {total} submitted</span>'
+                f'aria-label="Walkthroughs done"><span style="width:{done_count / total * 100:.0f}%"></span></div>'
+                f'<span>{done_count} of {total} done</span>'
                 f'{clear}</div>') if total else ""
         body = (f'<ol class="panel hlist">{"".join(rows)}</ol>' if rows else
                 '<section class="panel hempty"><h2>No walkthroughs yet</h2><p class="mute">Run serve.py with a walkthrough\'s data.json and diff to add one here.</p></section>')
@@ -681,6 +749,8 @@ document.addEventListener('click', async ev => {
   document.getElementById('status').textContent = 'Could not remove. Is the review hub still running?';
   alert('Could not remove. Is the review hub still running?');
 });
+// reviews, merges and closes made on GitHub since the pages were last open
+post('/hub/sync', {}).then(r => r.json()).then(j => { if (j.changed) location.reload(); }).catch(() => {});
 """
 
 
@@ -826,10 +896,12 @@ def make_handler(hub, version):
         def do_POST(self):
             if not self.host_ok():
                 return self.send(403, {"error": "forbidden"})
-            if self.path in ("/hub/remove", "/hub/clear-submitted"):
+            if self.path in ("/hub/remove", "/hub/clear-submitted", "/hub/sync"):
                 if not secrets.compare_digest(self.headers.get("X-Index-Token", ""), hub.index_token):
                     return self.send(403, {"error": "forbidden"})
                 req = self.body()
+                if self.path == "/hub/sync":
+                    return self.send(200, {"changed": hub.sync()})
                 try:
                     if self.path == "/hub/clear-submitted":
                         return self.send(200, {"removed": hub.clear_submitted()})

@@ -101,6 +101,7 @@ a{color:var(--link)}
 .si.seen h3{color:var(--mute)}.si .btn{min-width:132px}
 .sl{flex:1 1 100%;display:grid;gap:4px;padding:4px 0 6px}.sl .ref{color:var(--text)}
 #sec-orphans{display:grid;gap:12px}#sec-orphans .th{max-width:780px}
+#sec-talk{display:grid;gap:12px}
 /* review: route on the left, the files one after the other on the right */
 .work{flex:1 0 auto;display:grid;grid-template-columns:clamp(204px,19vw,264px) minmax(0,1fr)}
 .side{position:sticky;top:0;align-self:start;max-height:100vh;overflow:auto;padding:22px 10px 24px clamp(8px,1.4vw,20px)}

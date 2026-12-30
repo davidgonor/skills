@@ -26,7 +26,9 @@ One local review hub serves every walkthrough at its own URL, with an index of a
 
 Remove on the index permanently deletes the hub's copy of a walkthrough, including your drafts, and asks first when you have not submitted it. Clear all submitted deletes every submitted one. Neither touches your repo, the PR, or the files the agent made.
 
-When a PR gets new commits, a description edit or new comments while its page is open, the page shows a banner at the top with Refresh and Dismiss, and an edge tab in the right margin while the banner is scrolled out of view. Neither moves what you are reading. Refresh reloads the diff, description and threads and keeps every draft, edit and comment of yours: one whose line changed is marked outdated instead of deleted. The summary, file notes and findings stay as written and are labelled with the head they were written at. `serve.py --refresh data.json` does the same from a script or hook.
+When a PR gets new commits, a description edit or new comments (on a line or in the conversation) while its page is open, the page shows a banner at the top with Refresh and Dismiss, and an edge tab in the right margin while the banner is scrolled out of view. Neither moves what you are reading. Refresh reloads the diff, description, threads and conversation and keeps every draft, edit and comment of yours: one whose line changed is marked outdated instead of deleted. The summary, file notes and findings stay as written and are labelled with the head they were written at. `serve.py --refresh data.json` does the same from a script or hook.
+
+Your review of the PR on GitHub, and a merge or close, show on the page and on the index without a Refresh. An approved, change-requested, merged or closed PR counts as done on the index. Clear all submitted leaves it, since only a walkthrough submitted from its page has nothing left unsent.
 
 - **PR review.** Submit posts the review you approve. For a rehearsal, run the page in dry-run mode.
 - **Local review.** Submit can return questions or requested changes to the agent. Approving the changes authorizes the agent to commit, push, and open a PR.

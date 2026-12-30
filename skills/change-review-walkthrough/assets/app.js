@@ -171,7 +171,7 @@ const EVENTS = LOCAL ? [['QUESTIONS', 'Questions'], ['FIX', 'Fix these'], ['APPR
 const STAGES = [['brief', 'Brief'], ['review', 'Review'], ['send', 'Send']];
 const S = {stage: 'brief', cur: START.id, viewed: new Set(), collapsed: new Set(FILES.filter(f => f.generated).map(f => f.id)), edits: {}, dec: {}, event: LOCAL ? 'FIX' : 'COMMENT', ready: false,
   own: [], nid: 0, posted: {}, err: {}, busy: '', copied: '', flash: '', status: '', review: (D.review && D.review.body) || '', reviewUrl: '', reviewErr: '', reviewWarn: '',
-  ed: {}, navKey: '', thOpen: {}, cmc: {}, res: {}, desc: false, descAll: false, sk: {}, onlyRound: false, exp: {}, ft: {}, focusKey: '', gen: LV ? LV.gen : 0, upd: null, updSig: '', dot: false, pulse: 0, note: '', stale: false, liveErr: ''};
+  ed: {}, navKey: '', gh: D.gh || null, thOpen: {}, cmc: {}, res: {}, desc: false, descAll: false, sk: {}, onlyRound: false, exp: {}, ft: {}, focusKey: '', gen: LV ? LV.gen : 0, upd: null, updSig: '', dot: false, pulse: 0, note: '', stale: false, liveErr: ''};
 /* Restore saved edits, decisions and your own comments: from serve.py when served, else from this browser. */
 const STORE = 'walkthrough:' + (D.url || D.title) + ':' + ((D.review && D.review.head) || '') + ':' + (ROUND ? ROUND.label : '');
 const SAVED = D.saved || (() => { try { return JSON.parse(localStorage.getItem(STORE) || 'null'); } catch (e) { return null; } })();
@@ -401,7 +401,12 @@ function sidebar() {
 }
 
 /* ---------- the PR moving under an open review ---------- */
+/* your review of the PR and whether it merged or closed, as GitHub has it */
+const ghNote = () => S.gh && S.gh.label ? '<div class="live" role="note"><p><b>' + esc(S.gh.label) + '.</b></p></div>' : '';
 function liveBar() {
+  return ghNote() + changeBar();
+}
+function changeBar() {
   if (!LV || !LIVE || S.reviewUrl) return '';
   if (S.stale) return '<div class="live" role="alert"><p><b>This page is out of date.</b> The walkthrough was refreshed elsewhere, so nothing here is saved until you reload.</p>' + btn('reload', '', 'btn sm pri', 'Reload', 'reload') + '</div>';
   const out = CM.filter(c => c.outdated).length + S.own.filter(o => o.outdated).length;
@@ -499,7 +504,7 @@ async function poll() {
   try {
     const j = await call('status', {});
     if (j.gen !== S.gen) { S.stale = true; return paintLive(); }
-    if (JSON.stringify(j) !== S.updSig) { if (S.dot && j.changed) S.pulse++; S.updSig = JSON.stringify(j); S.upd = j; if (!j.changed) S.dot = false; paintLive(); }
+    if (JSON.stringify(j) !== S.updSig) { if (S.dot && j.changed) S.pulse++; S.updSig = JSON.stringify(j); S.upd = j; S.gh = j.gh || S.gh; if (!j.changed) S.dot = false; paintLive(); }
   } catch (e) {}
 }
 
@@ -531,6 +536,17 @@ function judgeView() {
     '<div class="card found"><p>' + (n ? '<b>Claude drafted ' + plural(n, 'comment') + ':</b> ' + sevs.map(([s, k]) => '<span class="sev ' + s + '">' + (['important', 'optional'].includes(s) ? k + ' ' + s : plural(k, s)) + '</span>').join(', ') : 'Claude has no comments on this change.') + '</p>' +
     (top ? btn('gocm', top.key, 'txt', 'Go to the first ' + (top.sev === 'important' ? 'important ' : '') + 'one', 'found') : '') + '</div></section>';
 }
+/* comments on the PR that sit on no line */
+function talkView() {
+  const C = D.conversation || [];
+  if (!C.length) return '';
+  return '<section id="sec-talk" aria-labelledby="h-talk"><h2 id="h-talk">Conversation</h2>' + C.map(c => {
+    const id = 'c-' + c.id, open = S.thOpen[id], long = c.body.length > 700;
+    return '<div class="th conv"><div class="thh"><span><b>' + esc(c.author) + '</b> ' + esc(c.at) + '</span><span class="chr">' + (isUrl(c.url) ? '<a href="' + esc(c.url) + '" target="_blank" rel="noopener">Open on GitHub</a>' : '') + '</span></div>' +
+      '<div class="thl' + (long && !open ? ' clamp' : '') + '"><div class="thc"><span class="av" aria-hidden="true">' + esc(c.author.slice(0, 1).toUpperCase()) + '</span><div class="thb md">' + md(c.body) + '</div></div></div>' +
+      (long ? btn('thopen', id, 'txt', open ? 'Show less' : 'Show the whole comment', 'tho-' + id) : '') + '</div>';
+  }).join('') + '</section>';
+}
 function skimView() {
   if (!SKIM.length) return '';
   const n = ROUTINE.size, left = FILES.length - n;
@@ -548,7 +564,7 @@ function briefView() {
     '<p class="ro">' + esc(D.source) + ' &middot; ' + plural(FILES.length, 'file') + ', ' + plural(T.add, 'line') + ' added, ' + T.del + ' removed</p>' +
     (ROUND && ROUND.note ? '<p><b>' + esc(ROUND.label) + '</b>: ' + esc(ROUND.note) + '</p>' : '') +
     (D.pr_body ? '<h2 class="dh">PR description</h2><div class="md bdesc' + (long && !S.descAll ? ' clamp' : '') + '">' + md(D.pr_body) + '</div>' + (long ? btn('descall', '', 'txt', S.descAll ? 'Show less' : 'Show the whole description', 'descall') : '') : '') + '</section>' +
-    (JUDGE ? judgeView() : focusView()) + skimView() + orphanView() + '</main>';
+    (JUDGE ? judgeView() : focusView()) + skimView() + orphanView() + talkView() + '</main>';
 }
 
 const consequence = () => !LOCAL ? '' : S.event === 'QUESTIONS' ? 'Claude answers in the next round and changes no code.'
